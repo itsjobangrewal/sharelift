@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import threading
 import time
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -10,15 +12,23 @@ import requests
 from requests.adapters import HTTPAdapter
 
 
-def _ensure_access_token(url: str, token: str) -> str:
-    """Attach access_token query parameter to a URL if not already present."""
+def _ensure_access_token(url: str, token: str, replace: bool = False) -> str:
+    """Attach or replace access_token query parameter on a URL."""
     parsed = urlparse(url)
     params = parse_qsl(parsed.query, keep_blank_values=True)
-    if any(k == "access_token" and v for k, v in params):
+    if not replace and any(k == "access_token" and v for k, v in params):
         return url
     params = [(k, v) for k, v in params if k != "access_token"]
     params.append(("access_token", token))
     return urlunparse(parsed._replace(query=urlencode(params)))
+
+
+def _extract_access_token(url: str) -> str | None:
+    """Extract access_token query parameter from a URL if present."""
+    for k, v in parse_qsl(urlparse(url).query, keep_blank_values=True):
+        if k == "access_token" and v:
+            return v
+    return None
 
 
 def _retry_delay(
@@ -45,29 +55,76 @@ class SharePointV2Client:
         timeout: float = 60.0,
         pool_size: int = 16,
         max_retries: int = 5,
+        proxy: str | None = None,
+        token_refresher: Callable[[], str] | None = None,
     ) -> None:
         self.drive_base = drive_base.rstrip("/")
         self.token = token
         self.timeout = timeout
         self.max_retries = max_retries
+        self.token_refresher = token_refresher
+        self._token_lock = threading.Lock()
 
         self.session = requests.Session()
+        if proxy:
+            self.session.proxies = {"http": proxy, "https": proxy}
         adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
 
+    def update_token(self, new_token: str) -> None:
+        """Thread-safely replace the active access token."""
+        with self._token_lock:
+            self.token = new_token.strip()
+
+    def refresh_token_once(self, failed_token: str) -> bool:
+        """Invoke token_refresher once if self.token still matches failed_token."""
+        if self.token_refresher is None:
+            return False
+        with self._token_lock:
+            if self.token != failed_token:
+                return True
+            new_token = self.token_refresher()
+            cleaned = new_token.strip() if isinstance(new_token, str) else ""
+            if not cleaned or cleaned == failed_token:
+                return False
+            self.token = cleaned
+            return True
+
     def _get_json(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Perform a GET request with retries on 429, 5xx, and transient network errors."""
+        """Perform a GET request with retries on 429/5xx and optional 401 token refresh."""
         last_exc: Exception | None = None
+        refreshed_auth = False
+        current_url = url
+        current_params = dict(params) if params is not None else None
+
         for attempt in range(self.max_retries + 1):
             try:
-                resp = self.session.get(url, params=params, timeout=self.timeout)
+                resp = self.session.get(
+                    current_url, params=current_params, timeout=self.timeout
+                )
             except requests.RequestException as exc:
                 last_exc = exc
                 if attempt >= self.max_retries:
                     raise
                 time.sleep(_retry_delay(None, attempt))
                 continue
+
+            if resp.status_code == 401 and not refreshed_auth and self.token_refresher:
+                used_token = (
+                    str(current_params.get("access_token") or "")
+                    if current_params is not None
+                    else (_extract_access_token(current_url) or self.token)
+                )
+                if self.refresh_token_once(used_token):
+                    refreshed_auth = True
+                    with self._token_lock:
+                        fresh = self.token
+                    if current_params is not None:
+                        current_params["access_token"] = fresh
+                    else:
+                        current_url = _ensure_access_token(current_url, fresh, replace=True)
+                    continue
 
             if resp.status_code == 429 or 500 <= resp.status_code < 600:
                 if attempt >= self.max_retries:
@@ -89,7 +146,9 @@ class SharePointV2Client:
         else:
             url = f"{self.drive_base}/items/{item_id}/children"
 
-        params: dict[str, Any] | None = {"access_token": self.token, "$top": top}
+        with self._token_lock:
+            token_now = self.token
+        params: dict[str, Any] | None = {"access_token": token_now, "$top": top}
         items: list[dict[str, Any]] = []
 
         while url:
@@ -99,14 +158,18 @@ class SharePointV2Client:
             if isinstance(value, list):
                 items.extend(value)
             next_link = data.get("@odata.nextLink")
-            url = _ensure_access_token(next_link, self.token) if next_link else ""
+            with self._token_lock:
+                token_now = self.token
+            url = _ensure_access_token(next_link, token_now) if next_link else ""
 
         return items
 
     def get_download_url(self, item_id: str) -> str | None:
         """Fetch fresh @content.downloadUrl for an item."""
         url = f"{self.drive_base}/items/{item_id}"
-        data = self._get_json(url, params={"access_token": self.token})
+        with self._token_lock:
+            token_now = self.token
+        data = self._get_json(url, params={"access_token": token_now})
         download_url = data.get("@content.downloadUrl")
         return str(download_url) if download_url else None
 
@@ -140,6 +203,12 @@ class SharePointV2Client:
                         if isinstance(file_meta, dict)
                         else {}
                     )
+                    pkg_meta = item.get("package")
+                    pkg_type = pkg_meta.get("type") if isinstance(pkg_meta, dict) else None
+                    is_onenote = bool(
+                        pkg_type == "oneNote"
+                        or str(name).lower().endswith((".one", ".onetoc2"))
+                    )
                     file_entries.append(
                         {
                             "id": item.get("id"),
@@ -147,6 +216,7 @@ class SharePointV2Client:
                             "size": size,
                             "download_url": item.get("@content.downloadUrl"),
                             "hashes": hashes if isinstance(hashes, dict) else {},
+                            "is_onenote": is_onenote,
                         }
                     )
 

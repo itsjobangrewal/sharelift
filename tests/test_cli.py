@@ -307,3 +307,131 @@ def test_cli_retry_subcommand(
     assert raw_token not in captured.err
     assert "Retry complete: 1 transferred, 0 skipped, 0 failed" in captured.out
     assert (dest / "sub" / "retried.bin").read_bytes() == payload
+
+
+def test_cli_tree_json_and_ascii(
+    cli_server: _CliMockServer,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    raw_token = _make_jwt(1893456000)
+    cli_server.tree["root"] = [
+        {"id": "d1", "name": "videos", "folder": {"childCount": 1}},
+        {"id": "f0", "name": "note.one", "size": 9999, "package": {"type": "oneNote"}},
+    ]
+    cli_server.tree["d1"] = [
+        {"id": "f1", "name": "clip.mp4", "size": 2048},
+    ]
+    drive_url = f"{cli_server.base_url}/_api/v2.0/drives/drv-tree"
+
+    rc_json = main(
+        [
+            "tree",
+            "--drive-url",
+            drive_url,
+            "--token",
+            raw_token,
+            "--depth",
+            "2",
+            "--top",
+            "5",
+            "--skip-onenote",
+            "--json",
+        ]
+    )
+    assert rc_json == 0
+    out_json = capsys.readouterr().out
+    assert raw_token not in out_json
+    parsed = json.loads(out_json)
+    assert parsed["total_files"] == 1
+    assert parsed["folders"][0]["path"] == "videos"
+    assert parsed["folders"][0]["total_bytes"] == 2048
+
+    rc_ascii = main(
+        [
+            "tree",
+            "--drive-url",
+            drive_url,
+            "--token",
+            raw_token,
+            "--skip-onenote",
+        ]
+    )
+    assert rc_ascii == 0
+    out_ascii = capsys.readouterr().out
+    assert raw_token not in out_ascii
+    assert "videos" in out_ascii
+
+
+def test_cli_size_onenote_max_rate_and_proxy_flags(
+    cli_server: _CliMockServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    raw_token = _make_jwt(1893456000)
+    data = b"Z" * 512
+    cli_server.tree["root"] = [
+        {
+            "id": "small",
+            "name": "small.txt",
+            "size": 10,
+            "@content.downloadUrl": f"{cli_server.base_url}/dl/small",
+        },
+        {
+            "id": "target",
+            "name": "target.bin",
+            "size": len(data),
+            "@content.downloadUrl": f"{cli_server.base_url}/dl/target",
+        },
+        {
+            "id": "nb",
+            "name": "Notes.one",
+            "size": 500,
+            "package": {"type": "oneNote"},
+        },
+    ]
+    cli_server.file_blobs["/dl/target"] = data
+    drive_url = f"{cli_server.base_url}/_api/v2.0/drives/drv-flags"
+
+    from sharelift.client import SharePointV2Client
+
+    captured_proxies: list[dict[str, str]] = []
+    orig_init = SharePointV2Client.__init__
+
+    def _wrapped_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        captured_proxies.append(dict(self.session.proxies))
+        # Clear proxies so request hits local mock server directly
+        self.session.proxies = {}
+
+    monkeypatch.setattr("sharelift.cli.SharePointV2Client.__init__", _wrapped_init)
+
+    dest = tmp_path / "flags_out"
+    rc = main(
+        [
+            "sync",
+            "--dest",
+            str(dest),
+            "--drive-url",
+            drive_url,
+            "--token",
+            raw_token,
+            "--min-size",
+            "100B",
+            "--max-size",
+            "1K",
+            "--skip-onenote",
+            "--max-rate",
+            "10M",
+            "--proxy",
+            "http://127.0.0.1:9999",
+            "--quiet",
+        ]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert raw_token not in out
+    assert captured_proxies == [{"http": "http://127.0.0.1:9999", "https": "http://127.0.0.1:9999"}]
+    assert (dest / "target.bin").read_bytes() == data
+    assert not (dest / "small.txt").exists()
+    assert not (dest / "Notes.one").exists()

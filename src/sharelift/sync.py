@@ -1,4 +1,4 @@
-"""Tree inspection and concurrent file synchronization for sharelift."""
+"""Tree inspection, folder breakdown, and concurrent file synchronization for sharelift."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -17,6 +18,61 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from sharelift.client import SharePointV2Client
+
+_SIZE_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*([a-zA-Z]*)\s*$")
+_SIZE_UNITS: dict[str, int] = {
+    "": 1,
+    "b": 1,
+    "k": 1024,
+    "kb": 1024,
+    "m": 1024**2,
+    "mb": 1024**2,
+    "g": 1024**3,
+    "gb": 1024**3,
+    "t": 1024**4,
+    "tb": 1024**4,
+}
+
+
+def parse_size(spec: str) -> int:
+    """Parse a human size or rate string (e.g. '10MB', '1.5G', '512K') into bytes."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError(f"Invalid size specification: {spec!r}")
+    match = _SIZE_RE.match(spec)
+    if not match:
+        raise ValueError(f"Invalid size specification: {spec!r}")
+    number = float(match.group(1))
+    unit = match.group(2).lower()
+    if number < 0:
+        raise ValueError(f"Size must be non-negative: {spec!r}")
+    if unit not in _SIZE_UNITS:
+        raise ValueError(f"Unknown size unit {unit!r} in {spec!r}")
+    return int(number * _SIZE_UNITS[unit])
+
+
+class RateLimiter:
+    """Thread-safe aggregate byte rate limiter across download workers."""
+
+    def __init__(self, bytes_per_sec: int) -> None:
+        if bytes_per_sec <= 0:
+            raise ValueError("bytes_per_sec must be a positive integer.")
+        self.bytes_per_sec = bytes_per_sec
+        self._lock = threading.Lock()
+        self._next_time = time.monotonic()
+
+    def acquire(self, num_bytes: int) -> None:
+        """Sleep as needed so aggregate throughput stays within bytes_per_sec."""
+        if num_bytes <= 0:
+            return
+        duration = num_bytes / self.bytes_per_sec
+        with self._lock:
+            now = time.monotonic()
+            if self._next_time < now:
+                self._next_time = now
+            wait = self._next_time - now
+            self._next_time += duration
+        if wait > 0:
+            time.sleep(wait)
 
 
 @dataclass
@@ -47,12 +103,23 @@ def _safe_dest_path(dest_root: Path, rel_path: str) -> Path:
     return candidate
 
 
-def _matches_filters(
-    rel_path: str,
+def _matches_entry(
+    entry: dict[str, Any],
     include: list[str] | None,
     exclude: list[str] | None,
+    min_size: int | None,
+    max_size: int | None,
+    skip_onenote: bool,
 ) -> bool:
-    """Return True if rel_path passes include/exclude fnmatch glob filters."""
+    """Return True if a file entry passes glob, size, and OneNote filters."""
+    if skip_onenote and entry.get("is_onenote"):
+        return False
+    size = int(entry.get("size") or 0)
+    if min_size is not None and size < min_size:
+        return False
+    if max_size is not None and size > max_size:
+        return False
+    rel_path = str(entry["rel_path"])
     if exclude and any(fnmatch.fnmatch(rel_path, pat) for pat in exclude):
         return False
     if include:
@@ -64,11 +131,24 @@ def _filter_entries(
     files: list[dict[str, Any]],
     include: list[str] | None = None,
     exclude: list[str] | None = None,
+    min_size: int | None = None,
+    max_size: int | None = None,
+    skip_onenote: bool = False,
 ) -> list[dict[str, Any]]:
-    """Filter file entries by include/exclude glob patterns."""
-    if not include and not exclude:
+    """Filter file entries by glob, size bounds, and OneNote exclusion."""
+    if (
+        not include
+        and not exclude
+        and min_size is None
+        and max_size is None
+        and not skip_onenote
+    ):
         return files
-    return [f for f in files if _matches_filters(str(f["rel_path"]), include, exclude)]
+    return [
+        f
+        for f in files
+        if _matches_entry(f, include, exclude, min_size, max_size, skip_onenote)
+    ]
 
 
 def _select_hash_spec(hashes: dict[str, Any] | None) -> tuple[str, str] | None:
@@ -118,10 +198,20 @@ def inspect_tree(
     root_item_id: str = "root",
     include: list[str] | None = None,
     exclude: list[str] | None = None,
+    min_size: int | None = None,
+    max_size: int | None = None,
+    skip_onenote: bool = False,
 ) -> dict[str, Any]:
     """Walk the remote SharePoint tree and return summary counts and size."""
     files, folder_count, _total_bytes = client.walk_tree(root_item_id=root_item_id)
-    filtered = _filter_entries(files, include=include, exclude=exclude)
+    filtered = _filter_entries(
+        files,
+        include=include,
+        exclude=exclude,
+        min_size=min_size,
+        max_size=max_size,
+        skip_onenote=skip_onenote,
+    )
     total_bytes = sum(int(f.get("size") or 0) for f in filtered)
     return {
         "root_item_id": root_item_id,
@@ -132,6 +222,64 @@ def inspect_tree(
     }
 
 
+def build_tree(
+    client: SharePointV2Client,
+    root_item_id: str = "root",
+    include: list[str] | None = None,
+    exclude: list[str] | None = None,
+    min_size: int | None = None,
+    max_size: int | None = None,
+    skip_onenote: bool = False,
+    depth: int = 2,
+    top: int = 15,
+) -> dict[str, Any]:
+    """Aggregate filtered remote files by folder path up to `depth`, sorted by size."""
+    files, _folder_count, _total_bytes = client.walk_tree(root_item_id=root_item_id)
+    filtered = _filter_entries(
+        files,
+        include=include,
+        exclude=exclude,
+        min_size=min_size,
+        max_size=max_size,
+        skip_onenote=skip_onenote,
+    )
+
+    buckets: dict[str, list[int]] = {}
+    total_bytes = 0
+    for entry in filtered:
+        size = int(entry.get("size") or 0)
+        total_bytes += size
+        parts = PurePosixPath(str(entry["rel_path"])).parts[:-1]
+        if depth <= 0 or not parts:
+            folder_key = "/"
+        else:
+            folder_key = "/".join(parts[:depth])
+        bucket = buckets.setdefault(folder_key, [0, 0])
+        bucket[0] += 1
+        bucket[1] += size
+
+    sorted_items = sorted(buckets.items(), key=lambda kv: (-kv[1][1], kv[0]))
+    if top > 0:
+        sorted_items = sorted_items[:top]
+
+    folders = [
+        {
+            "path": path,
+            "file_count": counts[0],
+            "total_bytes": counts[1],
+            "total_gb": round(counts[1] / (1024**3), 4),
+        }
+        for path, counts in sorted_items
+    ]
+    return {
+        "root_item_id": root_item_id,
+        "total_files": len(filtered),
+        "total_bytes": total_bytes,
+        "total_gb": round(total_bytes / (1024**3), 4),
+        "folders": folders,
+    }
+
+
 def _download_one(
     client: SharePointV2Client,
     entry: dict[str, Any],
@@ -139,8 +287,9 @@ def _download_one(
     tmp_dir: Path,
     chunk_size: int,
     verify_hash: bool = False,
+    rate_limiter: RateLimiter | None = None,
 ) -> int:
-    """Stream one file to a .part temp file, refreshing downloadUrl once on 401/403."""
+    """Stream one file to a .part temp file, refreshing downloadUrl/token on 401/403."""
     item_id = str(entry.get("id") or "")
     rel_path = str(entry.get("rel_path") or "")
     download_url = entry.get("download_url")
@@ -161,6 +310,7 @@ def _download_one(
     try:
         resp = client.session.get(download_url, stream=True, timeout=client.timeout)
         if resp.status_code in (401, 403) and item_id:
+            failed_token = client.token
             resp.close()
             refreshed = client.get_download_url(item_id)
             if not refreshed:
@@ -169,6 +319,13 @@ def _download_one(
                     f"after HTTP {resp.status_code}."
                 )
             resp = client.session.get(refreshed, stream=True, timeout=client.timeout)
+            if resp.status_code == 401 and client.refresh_token_once(failed_token):
+                resp.close()
+                refreshed = client.get_download_url(item_id)
+                if refreshed:
+                    resp = client.session.get(
+                        refreshed, stream=True, timeout=client.timeout
+                    )
 
         with resp:
             resp.raise_for_status()
@@ -177,6 +334,8 @@ def _download_one(
             with part_path.open("wb") as fh:
                 for chunk in resp.iter_content(chunk_size=chunk_size):
                     if chunk:
+                        if rate_limiter is not None:
+                            rate_limiter.acquire(len(chunk))
                         fh.write(chunk)
                         written += len(chunk)
                         if hasher is not None:
@@ -237,6 +396,7 @@ def _run_sync_entries(
     chunk_size: int = 4 * 1024 * 1024,
     dry_run: bool = False,
     verify_hash: bool = False,
+    max_rate: int | None = None,
     failed_manifest: str | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> SyncStats:
@@ -244,6 +404,7 @@ def _run_sync_entries(
     start = time.monotonic()
     dest_root = Path(dest_dir).resolve()
     total_bytes = sum(int(f.get("size") or 0) for f in files)
+    rate_limiter = RateLimiter(max_rate) if max_rate is not None and max_rate > 0 else None
 
     stats = SyncStats(
         total_files=len(files),
@@ -320,6 +481,7 @@ def _run_sync_entries(
                         tmp_dir,
                         chunk_size,
                         verify_hash,
+                        rate_limiter,
                     ): entry
                     for entry, dest_path in to_download
                 }
@@ -399,10 +561,21 @@ def sync_tree(
     include: list[str] | None = None,
     exclude: list[str] | None = None,
     verify_hash: bool = False,
+    min_size: int | None = None,
+    max_size: int | None = None,
+    skip_onenote: bool = False,
+    max_rate: int | None = None,
 ) -> SyncStats:
     """Synchronize a SharePoint drive tree to dest_dir."""
     files, _folder_count, _total_bytes = client.walk_tree(root_item_id=root_item_id)
-    filtered = _filter_entries(files, include=include, exclude=exclude)
+    filtered = _filter_entries(
+        files,
+        include=include,
+        exclude=exclude,
+        min_size=min_size,
+        max_size=max_size,
+        skip_onenote=skip_onenote,
+    )
     return _run_sync_entries(
         client=client,
         files=filtered,
@@ -411,6 +584,7 @@ def sync_tree(
         chunk_size=chunk_size,
         dry_run=dry_run,
         verify_hash=verify_hash,
+        max_rate=max_rate,
         failed_manifest=failed_manifest,
         progress_cb=progress_cb,
     )
@@ -423,6 +597,7 @@ def retry_failed(
     concurrency: int = 8,
     chunk_size: int = 4 * 1024 * 1024,
     verify_hash: bool = False,
+    max_rate: int | None = None,
     failed_manifest: str | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> SyncStats:
@@ -454,6 +629,7 @@ def retry_failed(
         chunk_size=chunk_size,
         dry_run=False,
         verify_hash=verify_hash,
+        max_rate=max_rate,
         failed_manifest=failed_manifest,
         progress_cb=progress_cb,
     )

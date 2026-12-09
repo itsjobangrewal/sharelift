@@ -20,7 +20,8 @@ Many university and enterprise Microsoft 365 tenants block third-party OAuth app
 - **Resumable & atomic** — streams to temporary `.part` files and skips files already on disk with matching byte size.
 - **Concurrent & resilient** — configurable worker pool, `429 Retry-After` / `5xx` exponential backoff, and automatic `@content.downloadUrl` refresh on `401`/`403`.
 - **Token-safe by design** — raw tokens are never written to disk or printed to stdout/stderr (`redact_token()` everywhere).
-- **Filtered & verifiable** — `--include` / `--exclude` glob filters and optional `--verify-hash` (`sha256Hash` / `sha1Hash`) integrity checks.
+- **Filtered & verifiable** — `--include` / `--exclude` glob filters, `--min-size` / `--max-size`, `--skip-onenote`, and optional `--verify-hash` (`sha256Hash` / `sha1Hash`) integrity checks.
+- **Throttled, proxied & interactive** — `--max-rate` bandwidth caps, `--proxy` routing, and `--interactive-refresh` for mid-run token renewal.
 - **Failure manifest & retry** — optionally writes a `failed.json` report and lets you retry only failed items via `sharelift retry`.
 
 ---
@@ -89,9 +90,17 @@ sharelift inspect \
   --json
 ```
 
-### 3. Sync Files to Disk
+### 3. Summarize Folder Sizes (`tree`)
 
-Download the folder tree concurrently with live progress (`transferred/total GB | MB/s | ETA`), optional hash verification, and glob filters:
+Inspect the largest folders up to a given `--depth` (default `2`) and `--top` count (default `15`) as an ASCII table or JSON:
+
+```bash
+sharelift tree --curl-file curl.txt --depth 2 --top 15 --skip-onenote
+```
+
+### 4. Sync Files to Disk
+
+Download the folder tree concurrently with live progress (`transferred/total GB | MB/s | ETA`), optional hash verification, size/type/glob filters, bandwidth throttling (`--max-rate`), proxy support (`--proxy`), and interactive token renewal (`--interactive-refresh`):
 
 ```bash
 sharelift sync \
@@ -99,9 +108,16 @@ sharelift sync \
   --curl-file curl.txt \
   --concurrency 8 \
   --verify-hash \
+  --min-size 1MB \
+  --max-size 2GB \
+  --skip-onenote \
+  --max-rate 10MB \
+  --interactive-refresh \
   --exclude "*.tmp" \
   --failed-manifest failed.json
 ```
+
+You can also route requests through an HTTP/HTTPS proxy with `--proxy http://127.0.0.1:8080` (supported on `inspect`, `tree`, `sync`, and `retry`).
 
 Preview what would be downloaded without writing files (or pass `--quiet` to suppress per-file progress):
 
@@ -111,7 +127,7 @@ sharelift sync --dest ./my-backup --curl-file curl.txt --dry-run
 
 `sharelift sync` exits with code `0` when all files succeed (or are skipped) and `1` if any files fail.
 
-### 4. Retry Failed Files
+### 5. Retry Failed Files
 
 If a sync run recorded failures in `failed.json` (for example, after a token expired), grab a fresh cURL and retry only those failed items without re-walking the entire tree:
 
@@ -121,6 +137,8 @@ sharelift retry \
   --dest ./my-backup \
   --curl-file fresh_curl.txt \
   --verify-hash \
+  --max-rate 10MB \
+  --interactive-refresh \
   --out-manifest still_failed.json
 ```
 

@@ -13,7 +13,14 @@ from typing import Any
 
 from sharelift.client import SharePointV2Client
 from sharelift.curl_parser import CurlTarget, parse_curl_or_url, redact_token
-from sharelift.sync import SyncStats, inspect_tree, retry_failed, sync_tree
+from sharelift.sync import (
+    SyncStats,
+    build_tree,
+    inspect_tree,
+    parse_size,
+    retry_failed,
+    sync_tree,
+)
 
 _ACCESS_TOKEN_QUERY_RE = re.compile(r"(access_token=)([^&\s'\"]+)", re.IGNORECASE)
 
@@ -133,7 +140,7 @@ def _cmd_parse_curl(args: argparse.Namespace) -> int:
 
 
 def _add_filter_args(parser: argparse.ArgumentParser) -> None:
-    """Add repeatable --include and --exclude glob filter arguments."""
+    """Add repeatable --include/--exclude globs, size filters, and --skip-onenote."""
     parser.add_argument(
         "--include",
         action="append",
@@ -148,6 +155,56 @@ def _add_filter_args(parser: argparse.ArgumentParser) -> None:
         metavar="GLOB",
         help="Exclude relative paths matching GLOB (repeatable; wins over --include).",
     )
+    parser.add_argument(
+        "--min-size",
+        default=None,
+        metavar="SIZE",
+        help="Minimum file size (e.g. 10MB, 512KB).",
+    )
+    parser.add_argument(
+        "--max-size",
+        default=None,
+        metavar="SIZE",
+        help="Maximum file size (e.g. 2GB, 500MB).",
+    )
+    parser.add_argument(
+        "--skip-onenote",
+        action="store_true",
+        help="Skip OneNote notebooks/files (.one, .onetoc2, or oneNote package).",
+    )
+
+
+def _add_proxy_arg(parser: argparse.ArgumentParser) -> None:
+    """Add --proxy argument."""
+    parser.add_argument(
+        "--proxy",
+        default=None,
+        metavar="URL",
+        help="HTTP/HTTPS proxy URL (e.g. http://127.0.0.1:8080).",
+    )
+
+
+def _interactive_token_refresher() -> str:
+    """Prompt on stderr/stdin for a fresh cURL, URL, or raw access token."""
+    print(
+        "\n[sharelift] Access token expired (401). Paste a fresh cURL, URL, or token: ",
+        end="",
+        file=sys.stderr,
+        flush=True,
+    )
+    raw = input().strip()
+    if not raw:
+        raise ValueError("No token or cURL provided during interactive refresh.")
+    if "_api/v2.0" in raw.lower() or raw.lower().startswith(("curl ", "http://", "https://")):
+        return parse_curl_or_url(raw).token
+    return raw
+
+
+def _parse_optional_size(spec: str | None) -> int | None:
+    """Parse an optional human-readable size string into bytes."""
+    if spec is None:
+        return None
+    return parse_size(spec)
 
 
 def _make_progress_cb(token: str, quiet: bool):
@@ -197,13 +254,18 @@ def _print_sync_summary(mode: str, stats: SyncStats) -> None:
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
     drive_base, token, root_id = _resolve_target(args)
-    client = SharePointV2Client(drive_base, token)
+    min_size = _parse_optional_size(args.min_size)
+    max_size = _parse_optional_size(args.max_size)
+    client = SharePointV2Client(drive_base, token, proxy=args.proxy)
     try:
         info: dict[str, Any] = inspect_tree(
             client,
             root_item_id=root_id,
             include=args.include,
             exclude=args.exclude,
+            min_size=min_size,
+            max_size=max_size,
+            skip_onenote=args.skip_onenote,
         )
     except Exception as exc:
         raise RuntimeError(_sanitize_text(str(exc), token)) from exc
@@ -232,9 +294,76 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_tree_table(tree_data: dict[str, Any]) -> str:
+    """Render build_tree() output as an ASCII folder size table."""
+    folders = tree_data.get("folders", [])
+    total_files = int(tree_data.get("total_files", 0))
+    total_bytes = int(tree_data.get("total_bytes", 0))
+    total_gb = float(tree_data.get("total_gb", 0.0))
+
+    if not folders:
+        return (
+            f"No matching files found.\n"
+            f"Total: {total_files} files, {total_gb:.4f} GB ({total_bytes} bytes)"
+        )
+
+    path_width = max(len("Folder"), *(len(str(f["path"])) for f in folders))
+    path_width = min(path_width, 60)
+    header = f"{'Folder':<{path_width}} | {'Files':>7} | {'Size (GB)':>10} | {'Bytes':>14}"
+    sep = "-" * len(header)
+    lines = [header, sep]
+    for folder in folders:
+        path = str(folder["path"])
+        if len(path) > path_width:
+            path = "..." + path[-(path_width - 3) :]
+        files_n = int(folder["file_count"])
+        gb_val = float(folder["total_gb"])
+        bytes_val = int(folder["total_bytes"])
+        lines.append(f"{path:<{path_width}} | {files_n:>7} | {gb_val:>10.4f} | {bytes_val:>14}")
+    lines.append(sep)
+    lines.append(f"Total: {total_files} files, {total_gb:.4f} GB ({total_bytes} bytes)")
+    return "\n".join(lines)
+
+
+def _cmd_tree(args: argparse.Namespace) -> int:
+    drive_base, token, root_id = _resolve_target(args)
+    min_size = _parse_optional_size(args.min_size)
+    max_size = _parse_optional_size(args.max_size)
+    client = SharePointV2Client(drive_base, token, proxy=args.proxy)
+    try:
+        tree_data: dict[str, Any] = build_tree(
+            client,
+            root_item_id=root_id,
+            include=args.include,
+            exclude=args.exclude,
+            min_size=min_size,
+            max_size=max_size,
+            skip_onenote=args.skip_onenote,
+            depth=args.depth,
+            top=args.top,
+        )
+    except Exception as exc:
+        raise RuntimeError(_sanitize_text(str(exc), token)) from exc
+
+    if args.json:
+        print(json.dumps(tree_data, indent=2))
+    else:
+        print(_format_tree_table(tree_data))
+    return 0
+
+
 def _cmd_sync(args: argparse.Namespace) -> int:
     drive_base, token, root_id = _resolve_target(args)
-    client = SharePointV2Client(drive_base, token)
+    min_size = _parse_optional_size(args.min_size)
+    max_size = _parse_optional_size(args.max_size)
+    max_rate = _parse_optional_size(args.max_rate)
+    refresher = _interactive_token_refresher if args.interactive_refresh else None
+    client = SharePointV2Client(
+        drive_base,
+        token,
+        proxy=args.proxy,
+        token_refresher=refresher,
+    )
     progress_cb = _make_progress_cb(token, args.quiet)
 
     try:
@@ -249,9 +378,13 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             include=args.include,
             exclude=args.exclude,
             verify_hash=args.verify_hash,
+            min_size=min_size,
+            max_size=max_size,
+            skip_onenote=args.skip_onenote,
+            max_rate=max_rate,
         )
     except Exception as exc:
-        raise RuntimeError(_sanitize_text(str(exc), token)) from exc
+        raise RuntimeError(_sanitize_text(str(exc), client.token)) from exc
 
     mode = "Dry run complete" if args.dry_run else "Sync complete"
     _print_sync_summary(mode, stats)
@@ -260,7 +393,14 @@ def _cmd_sync(args: argparse.Namespace) -> int:
 
 def _cmd_retry(args: argparse.Namespace) -> int:
     drive_base, token, _root_id = _resolve_target(args)
-    client = SharePointV2Client(drive_base, token)
+    max_rate = _parse_optional_size(args.max_rate)
+    refresher = _interactive_token_refresher if args.interactive_refresh else None
+    client = SharePointV2Client(
+        drive_base,
+        token,
+        proxy=args.proxy,
+        token_refresher=refresher,
+    )
     progress_cb = _make_progress_cb(token, args.quiet)
 
     try:
@@ -270,11 +410,12 @@ def _cmd_retry(args: argparse.Namespace) -> int:
             dest_dir=args.dest,
             concurrency=args.concurrency,
             verify_hash=args.verify_hash,
+            max_rate=max_rate,
             failed_manifest=args.out_manifest,
             progress_cb=progress_cb,
         )
     except Exception as exc:
-        raise RuntimeError(_sanitize_text(str(exc), token)) from exc
+        raise RuntimeError(_sanitize_text(str(exc), client.token)) from exc
 
     _print_sync_summary("Retry complete", stats)
     return 1 if stats.failed_files > 0 else 0
@@ -304,8 +445,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_auth_args(p_inspect)
     _add_filter_args(p_inspect)
+    _add_proxy_arg(p_inspect)
     p_inspect.add_argument("--json", action="store_true", help="Output result as JSON.")
     p_inspect.set_defaults(func=_cmd_inspect)
+
+    p_tree = subparsers.add_parser(
+        "tree",
+        help="Summarize folder sizes up to a given depth as an ASCII table or JSON.",
+    )
+    _add_auth_args(p_tree)
+    _add_filter_args(p_tree)
+    _add_proxy_arg(p_tree)
+    p_tree.add_argument(
+        "--depth",
+        type=int,
+        default=2,
+        help="Folder depth to aggregate (default: 2).",
+    )
+    p_tree.add_argument("--top", type=int, default=15, help="Max folders to show (default: 15).")
+    p_tree.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_tree.set_defaults(func=_cmd_tree)
 
     p_sync = subparsers.add_parser(
         "sync",
@@ -314,11 +473,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--dest", required=True, help="Destination directory.")
     _add_auth_args(p_sync)
     _add_filter_args(p_sync)
+    _add_proxy_arg(p_sync)
     p_sync.add_argument(
         "--concurrency",
         type=int,
         default=8,
         help="Number of worker threads (default: 8).",
+    )
+    p_sync.add_argument(
+        "--max-rate",
+        default=None,
+        metavar="RATE",
+        help="Max download rate per second (e.g. 10MB, 512KB).",
+    )
+    p_sync.add_argument(
+        "--interactive-refresh",
+        action="store_true",
+        help="Prompt for a fresh cURL/token on stderr/stdin if a 401 occurs mid-run.",
     )
     p_sync.add_argument(
         "--dry-run",
@@ -355,11 +526,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_retry.add_argument("--dest", required=True, help="Destination directory.")
     _add_auth_args(p_retry)
+    _add_proxy_arg(p_retry)
     p_retry.add_argument(
         "--concurrency",
         type=int,
         default=8,
         help="Number of worker threads (default: 8).",
+    )
+    p_retry.add_argument(
+        "--max-rate",
+        default=None,
+        metavar="RATE",
+        help="Max download rate per second (e.g. 10MB, 512KB).",
+    )
+    p_retry.add_argument(
+        "--interactive-refresh",
+        action="store_true",
+        help="Prompt for a fresh cURL/token on stderr/stdin if a 401 occurs mid-run.",
     )
     p_retry.add_argument(
         "--verify-hash",

@@ -205,6 +205,7 @@ def test_walk_tree_nested_folders(mock_server: _MockSharePointServer) -> None:
             "size": 100,
             "download_url": "https://cdn.example/readme",
             "hashes": {},
+            "is_onenote": False,
         },
         {
             "id": "file-a1",
@@ -212,6 +213,7 @@ def test_walk_tree_nested_folders(mock_server: _MockSharePointServer) -> None:
             "size": 250,
             "download_url": "https://cdn.example/notes",
             "hashes": {},
+            "is_onenote": False,
         },
         {
             "id": "file-b1",
@@ -219,6 +221,7 @@ def test_walk_tree_nested_folders(mock_server: _MockSharePointServer) -> None:
             "size": 500,
             "download_url": "https://cdn.example/deep",
             "hashes": {"sha256Hash": "ABCD"},
+            "is_onenote": False,
         },
     ]
 
@@ -268,3 +271,81 @@ def test_raises_after_exhausting_retries(
     client = SharePointV2Client(drive_base=drive_base, token="tok_fail", max_retries=2)
     with pytest.raises(requests.HTTPError):
         client.get_download_url("item-fail")
+
+
+def test_walk_tree_detects_onenote_items(mock_server: _MockSharePointServer) -> None:
+    drive_base = f"{mock_server.base_url}/_api/v2.0/drives/drv1"
+    mock_server.add_route(
+        "/_api/v2.0/drives/drv1/root/children",
+        [
+            (
+                200,
+                {},
+                {
+                    "value": [
+                        {
+                            "id": "nb1",
+                            "name": "Notebook",
+                            "size": 128,
+                            "package": {"type": "oneNote"},
+                        },
+                        {
+                            "id": "sec1",
+                            "name": "Section.one",
+                            "size": 64,
+                        },
+                        {
+                            "id": "doc1",
+                            "name": "Report.pdf",
+                            "size": 256,
+                        },
+                    ]
+                },
+            )
+        ],
+    )
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_on")
+    files, _folders, _total = client.walk_tree("root")
+    by_id = {f["id"]: f for f in files}
+    assert by_id["nb1"]["is_onenote"] is True
+    assert by_id["sec1"]["is_onenote"] is True
+    assert by_id["doc1"]["is_onenote"] is False
+
+
+def test_client_proxy_and_401_token_refresher(mock_server: _MockSharePointServer) -> None:
+    drive_base = f"{mock_server.base_url}/_api/v2.0/drives/drv1"
+    mock_server.add_route(
+        "/_api/v2.0/drives/drv1/items/item-auth",
+        [
+            (401, {}, {"error": "expired"}),
+            (200, {}, {"id": "item-auth", "@content.downloadUrl": "https://cdn.example/fresh"}),
+        ],
+    )
+
+    refresher_calls = 0
+
+    def _refresh() -> str:
+        nonlocal refresher_calls
+        refresher_calls += 1
+        return "tok_refreshed_new"
+
+    client = SharePointV2Client(
+        drive_base=drive_base,
+        token="tok_old",
+        proxy="http://127.0.0.1:8888",
+        token_refresher=_refresh,
+    )
+    assert client.session.proxies == {
+        "http": "http://127.0.0.1:8888",
+        "https": "http://127.0.0.1:8888",
+    }
+    # Clear proxies before hitting local mock_server directly
+    client.session.proxies = {}
+
+    url = client.get_download_url("item-auth")
+    assert url == "https://cdn.example/fresh"
+    assert refresher_calls == 1
+    assert client.token == "tok_refreshed_new"
+    assert mock_server.requests_log[0][1]["access_token"] == ["tok_old"]
+    assert mock_server.requests_log[1][1]["access_token"] == ["tok_refreshed_new"]

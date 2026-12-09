@@ -14,7 +14,14 @@ from urllib.parse import urlparse
 import pytest
 
 from sharelift.client import SharePointV2Client
-from sharelift.sync import inspect_tree, retry_failed, sync_tree
+from sharelift.sync import (
+    RateLimiter,
+    build_tree,
+    inspect_tree,
+    parse_size,
+    retry_failed,
+    sync_tree,
+)
 
 
 class _SyncMockServer:
@@ -493,3 +500,143 @@ def test_progress_cb_includes_mb_per_sec_and_eta_seconds(
         assert isinstance(ev["eta_seconds"], float)
         assert ev["transferred_bytes"] > 0
         assert ev["total_bytes"] == 4096
+
+
+def test_parse_size_valid_and_invalid() -> None:
+    assert parse_size("100") == 100
+    assert parse_size("10K") == 10 * 1024
+    assert parse_size("50M") == 50 * 1024 * 1024
+    assert parse_size("2G") == 2 * 1024**3
+    assert parse_size("1.5KB") == int(1.5 * 1024)
+
+    for bad in ("", "-5M", "10XB", "abc"):
+        with pytest.raises(ValueError):
+            parse_size(bad)
+
+
+def test_min_size_max_size_skip_onenote_filters(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+) -> None:
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    sync_server.tree_children["root"] = [
+        {
+            "id": "tiny",
+            "name": "tiny.txt",
+            "size": 10,
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/tiny",
+        },
+        {
+            "id": "mid",
+            "name": "mid.bin",
+            "size": 500,
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/mid",
+        },
+        {
+            "id": "huge",
+            "name": "huge.bin",
+            "size": 5000,
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/huge",
+        },
+        {
+            "id": "nb",
+            "name": "Notes.one",
+            "size": 400,
+            "package": {"type": "oneNote"},
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/nb",
+        },
+    ]
+    sync_server.file_blobs["/dl/mid"] = (200, b"M" * 500)
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_filt")
+    ins = inspect_tree(client, min_size=100, max_size=1000, skip_onenote=True)
+    assert ins["file_count"] == 1
+    assert ins["total_bytes"] == 500
+
+    tree = build_tree(client, min_size=100, max_size=1000, skip_onenote=True)
+    assert tree["total_files"] == 1
+    assert tree["total_bytes"] == 500
+
+    dest = tmp_path / "filt_out"
+    stats = sync_tree(client, str(dest), min_size=100, max_size=1000, skip_onenote=True)
+    assert stats.total_files == 1
+    assert stats.transferred_files == 1
+    assert (dest / "mid.bin").read_bytes() == b"M" * 500
+    assert not (dest / "tiny.txt").exists()
+    assert not (dest / "huge.bin").exists()
+    assert not (dest / "Notes.one").exists()
+
+
+def test_build_tree_depth_and_top_sorting(sync_server: _SyncMockServer) -> None:
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    sync_server.tree_children["root"] = [
+        {"id": "d_a", "name": "alpha", "folder": {"childCount": 1}},
+        {"id": "d_b", "name": "beta", "folder": {"childCount": 1}},
+        {
+            "id": "f_root",
+            "name": "root.txt",
+            "size": 50,
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/r",
+        },
+    ]
+    sync_server.tree_children["d_a"] = [
+        {"id": "d_a2", "name": "deep", "folder": {"childCount": 1}},
+    ]
+    sync_server.tree_children["d_a2"] = [
+        {
+            "id": "f_a",
+            "name": "big.bin",
+            "size": 3000,
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/a",
+        },
+    ]
+    sync_server.tree_children["d_b"] = [
+        {
+            "id": "f_b",
+            "name": "med.bin",
+            "size": 1000,
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/b",
+        },
+    ]
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_tree")
+    result = build_tree(client, depth=2, top=2)
+    assert result["total_files"] == 3
+    assert result["total_bytes"] == 4050
+    assert len(result["folders"]) == 2
+    assert result["folders"][0]["path"] == "alpha/deep"
+    assert result["folders"][0]["total_bytes"] == 3000
+    assert result["folders"][1]["path"] == "beta"
+    assert result["folders"][1]["total_bytes"] == 1000
+
+
+def test_rate_limiter_and_max_rate_in_sync_tree(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleep_calls: list[float] = []
+    monkeypatch.setattr("sharelift.sync.time.sleep", sleep_calls.append)
+
+    limiter = RateLimiter(1000)
+    limiter.acquire(500)
+    limiter.acquire(500)
+    assert len(sleep_calls) >= 1
+
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    payload = b"R" * 1024
+    sync_server.tree_children["root"] = [
+        {
+            "id": "rl1",
+            "name": "throttled.bin",
+            "size": len(payload),
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/rl1",
+        }
+    ]
+    sync_server.file_blobs["/dl/rl1"] = (200, payload)
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_rl")
+    dest = tmp_path / "rl_out"
+    stats = sync_tree(client, str(dest), chunk_size=256, max_rate=1024)
+    assert stats.transferred_files == 1
+    assert (dest / "throttled.bin").read_bytes() == payload
