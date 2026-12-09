@@ -1,0 +1,115 @@
+# sharelift
+
+**Lift your files out of OAuth-locked SharePoint / OneDrive for Business — no Azure AD app required.**
+
+---
+
+## Why `sharelift` exists
+
+Many university and enterprise Microsoft 365 tenants block third-party OAuth apps (including `rclone`, custom Azure AD app registrations, and external sync clients) with *"Need admin approval"*. When you are graduating, leaving a job, or simply trying to back up your own files, you are often left with nothing but a browser session.
+
+`sharelift` bridges that gap. Instead of registering an Azure AD application, it uses the short-lived `_api/v2.0` `access_token` already issued to your own browser session—allowing you to inspect and concurrently sync entire folder trees to local disk or Google Drive (via Colab) with automatic retries, atomic `.part` writes, and size-based resume.
+
+---
+
+## Features
+
+- **Zero Azure AD setup** — works with a pasted cURL or URL from your browser's Network tab.
+- **Resumable & atomic** — streams to temporary `.part` files and skips files already on disk with matching byte size.
+- **Concurrent & resilient** — configurable worker pool, `429 Retry-After` / `5xx` exponential backoff, and automatic `@content.downloadUrl` refresh on `401`/`403`.
+- **Token-safe by design** — raw tokens are never written to disk or printed to stdout/stderr (`redact_token()` everywhere).
+- **Failure manifest** — optionally writes a `failed.json` report if any files fail so nothing is silently lost.
+
+---
+
+## Quick Start
+
+### Install
+
+```bash
+pip install sharelift
+```
+
+Or for local development:
+
+```bash
+pip install -e ".[dev]"
+```
+
+*(Moving files directly to Google Drive? See the [Google Colab Migration Guide](docs/colab-guide.md).)*
+
+---
+
+## How to Grab Your `_api/v2.0` cURL from DevTools
+
+1. Open your SharePoint or OneDrive for Business folder in your browser.
+2. Open **DevTools** (`F12`) -> **Network** tab.
+3. Filter for `_api/v2.0`.
+4. Navigate into the folder you want to export (or refresh).
+5. Right-click a matching request (e.g., `.../_api/v2.0/drives/<DRIVE_ID>/items/<ITEM_ID>/children?...`) -> **Copy** -> **Copy as cURL** (bash or Windows cmd).
+
+---
+
+## CLI Usage
+
+### 1. Parse & Verify a cURL Command
+
+Check that your cURL parses cleanly, inspect the `drive_base` and `item_id`, and see whether the token is still valid (the token itself is redacted):
+
+```bash
+sharelift parse-curl --input "curl 'https://contoso.sharepoint.com/sites/TeamSite/_api/v2.0/drives/b!exampleDriveId/items/01EXAMPLEITEM/children?access_token=eyJ...'"
+```
+
+Or read from a temporary file (e.g., `curl.txt`, which you can delete afterward) or stdin:
+
+```bash
+sharelift parse-curl --file curl.txt --json
+```
+
+### 2. Inspect a Folder Tree
+
+Walk the folder hierarchy and print file count, folder count, and total size in GB:
+
+```bash
+sharelift inspect --curl-file curl.txt
+```
+
+You can also pass `--drive-url` and `--token` explicitly, override `--root-id`, or output JSON with `--json`:
+
+```bash
+sharelift inspect \
+  --drive-url "https://contoso.sharepoint.com/sites/TeamSite/_api/v2.0/drives/b!exampleDriveId" \
+  --token "$SHARELIFT_TOKEN" \
+  --root-id root \
+  --json
+```
+
+### 3. Sync Files to Disk
+
+Download the folder tree concurrently with progress output:
+
+```bash
+sharelift sync --dest ./my-backup --curl-file curl.txt --concurrency 8 --failed-manifest failed.json
+```
+
+Preview what would be downloaded without writing files:
+
+```bash
+sharelift sync --dest ./my-backup --curl-file curl.txt --dry-run
+```
+
+`sharelift sync` exits with code `0` when all files succeed (or are skipped) and `1` if any files fail.
+
+---
+
+## Security & Privacy
+
+- **Tokens are never saved to disk** by `sharelift` and are never printed in full to stdout or stderr.
+- **Short-lived credentials**: Browser `_api/v2.0` tokens typically expire after ~1 hour. If a long transfer hits `401` errors, grab a fresh cURL from DevTools and re-run `sharelift sync`—existing files with matching sizes are skipped automatically.
+- **Authorized use only**: `sharelift` is intended strictly for backing up or migrating your own authorized SharePoint / OneDrive data.
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE) for details.

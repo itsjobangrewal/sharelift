@@ -1,0 +1,284 @@
+"""Tests for sharelift.sync."""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import pytest
+
+from sharelift.client import SharePointV2Client
+from sharelift.sync import inspect_tree, sync_tree
+
+
+class _SyncMockServer:
+    def __init__(self) -> None:
+        self.tree_children: dict[str, list[dict[str, Any]]] = {}
+        self.item_refresh: dict[str, str] = {}
+        self.file_blobs: dict[str, tuple[int, bytes]] = {}
+        self.download_hits: list[str] = []
+        self._lock = threading.Lock()
+        server_ref = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                path = parsed.path
+
+                if path in server_ref.file_blobs:
+                    with server_ref._lock:
+                        server_ref.download_hits.append(path)
+                    status, blob = server_ref.file_blobs[path]
+                    self.send_response(status)
+                    self.send_header("Content-Length", str(len(blob)))
+                    self.end_headers()
+                    if blob:
+                        self.wfile.write(blob)
+                    return
+
+                if path.endswith("/root/children"):
+                    body = {"value": server_ref.tree_children.get("root", [])}
+                    self._send_json(200, body)
+                    return
+
+                if "/items/" in path and path.endswith("/children"):
+                    item_id = path.split("/items/")[1].split("/children")[0]
+                    body = {"value": server_ref.tree_children.get(item_id, [])}
+                    self._send_json(200, body)
+                    return
+
+                if "/items/" in path:
+                    item_id = path.split("/items/")[1]
+                    refreshed = server_ref.item_refresh.get(item_id)
+                    if refreshed:
+                        self._send_json(200, {"id": item_id, "@content.downloadUrl": refreshed})
+                    else:
+                        self._send_json(404, {"error": "no download url"})
+                    return
+
+                self._send_json(404, {"error": "not found"})
+
+            def _send_json(self, status: int, body: dict[str, Any]) -> None:
+                payload = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def base_url(self) -> str:
+        host, port = self._httpd.server_address
+        return f"http://{host}:{port}"
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+
+
+@pytest.fixture
+def sync_server() -> Iterator[_SyncMockServer]:
+    srv = _SyncMockServer()
+    try:
+        yield srv
+    finally:
+        srv.close()
+
+
+def test_concurrent_download_and_atomic_part_rename(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+) -> None:
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    blobs = {
+        f"f{i}": (f"content-for-file-{i}" * 20).encode("utf-8")
+        for i in range(6)
+    }
+    sync_server.tree_children["root"] = [
+        {"id": "sub", "name": "nested", "folder": {"childCount": 3}},
+        *[
+            {
+                "id": f"f{i}",
+                "name": f"file{i}.txt",
+                "size": len(blobs[f"f{i}"]),
+                "@content.downloadUrl": f"{sync_server.base_url}/dl/f{i}",
+            }
+            for i in range(3)
+        ],
+    ]
+    sync_server.tree_children["sub"] = [
+        {
+            "id": f"f{i}",
+            "name": f"file{i}.txt",
+            "size": len(blobs[f"f{i}"]),
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/f{i}",
+        }
+        for i in range(3, 6)
+    ]
+    for fid, data in blobs.items():
+        sync_server.file_blobs[f"/dl/{fid}"] = (200, data)
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_sync")
+    summary = inspect_tree(client, "root")
+    assert summary["file_count"] == 6
+    assert summary["folder_count"] == 1
+    assert summary["total_bytes"] == sum(len(b) for b in blobs.values())
+
+    dest = tmp_path / "out"
+    stats = sync_tree(client, str(dest), concurrency=4, chunk_size=32)
+
+    assert stats.total_files == 6
+    assert stats.transferred_files == 6
+    assert stats.skipped_files == 0
+    assert stats.failed_files == 0
+    assert stats.transferred_bytes == sum(len(b) for b in blobs.values())
+    assert list(dest.rglob("*.part")) == []
+
+    for i in range(3):
+        assert (dest / f"file{i}.txt").read_bytes() == blobs[f"f{i}"]
+    for i in range(3, 6):
+        assert (dest / "nested" / f"file{i}.txt").read_bytes() == blobs[f"f{i}"]
+
+
+def test_skips_existing_files_with_matching_size(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+) -> None:
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    existing_data = b"already-here"
+    new_data = b"brand-new-file"
+
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    # Same length as existing_data, different marker bytes to prove it wasn't overwritten
+    sentinel = b"X" * len(existing_data)
+    (dest / "keep.bin").write_bytes(sentinel)
+
+    sync_server.tree_children["root"] = [
+        {
+            "id": "keep",
+            "name": "keep.bin",
+            "size": len(existing_data),
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/keep",
+        },
+        {
+            "id": "fresh",
+            "name": "fresh.bin",
+            "size": len(new_data),
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/fresh",
+        },
+    ]
+    sync_server.file_blobs["/dl/keep"] = (200, existing_data)
+    sync_server.file_blobs["/dl/fresh"] = (200, new_data)
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_skip")
+    stats = sync_tree(client, str(dest))
+
+    assert stats.total_files == 2
+    assert stats.skipped_files == 1
+    assert stats.transferred_files == 1
+    assert (dest / "keep.bin").read_bytes() == sentinel
+    assert (dest / "fresh.bin").read_bytes() == new_data
+    assert "/dl/keep" not in sync_server.download_hits
+
+
+@pytest.mark.parametrize("expired_status", [401, 403])
+def test_refreshes_expired_download_url_on_401_or_403(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+    expired_status: int,
+) -> None:
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    payload = b"refreshed-payload-bytes"
+
+    sync_server.tree_children["root"] = [
+        {
+            "id": "exp-item",
+            "name": "doc.pdf",
+            "size": len(payload),
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/expired",
+        }
+    ]
+    sync_server.file_blobs["/dl/expired"] = (expired_status, b"expired")
+    sync_server.file_blobs["/dl/refreshed"] = (200, payload)
+    sync_server.item_refresh["exp-item"] = f"{sync_server.base_url}/dl/refreshed"
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_refresh")
+    dest = tmp_path / "dest"
+    stats = sync_tree(client, str(dest))
+
+    assert stats.transferred_files == 1
+    assert stats.failed_files == 0
+    assert (dest / "doc.pdf").read_bytes() == payload
+    assert "/dl/expired" in sync_server.download_hits
+    assert "/dl/refreshed" in sync_server.download_hits
+
+
+def test_dry_run_does_not_download_or_create_files(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+) -> None:
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    sync_server.tree_children["root"] = [
+        {
+            "id": "item1",
+            "name": "report.csv",
+            "size": 42,
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/item1",
+        }
+    ]
+    sync_server.file_blobs["/dl/item1"] = (200, b"x" * 42)
+
+    events: list[dict[str, Any]] = []
+    client = SharePointV2Client(drive_base=drive_base, token="tok_dry")
+    dest = tmp_path / "dry_dest"
+    stats = sync_tree(client, str(dest), dry_run=True, progress_cb=events.append)
+
+    assert stats.total_files == 1
+    assert stats.transferred_files == 0
+    assert stats.failed_files == 0
+    assert not dest.exists()
+    assert sync_server.download_hits == []
+    assert events == [{"status": "dry_run", "rel_path": "report.csv", "size": 42}]
+
+
+def test_failed_manifest_written_on_download_error(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+) -> None:
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    sync_server.tree_children["root"] = [
+        {
+            "id": "bad-item",
+            "name": "broken.zip",
+            "size": 100,
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/broken",
+        }
+    ]
+    sync_server.file_blobs["/dl/broken"] = (500, b"server error")
+
+    manifest = tmp_path / "reports" / "failed.json"
+    client = SharePointV2Client(drive_base=drive_base, token="tok_err")
+    stats = sync_tree(client, str(tmp_path / "dest"), failed_manifest=str(manifest))
+
+    assert stats.failed_files == 1
+    assert stats.transferred_files == 0
+    assert manifest.exists()
+
+    recorded = json.loads(manifest.read_text(encoding="utf-8"))
+    assert len(recorded) == 1
+    assert recorded[0]["id"] == "bad-item"
+    assert recorded[0]["rel_path"] == "broken.zip"
+    assert "error" in recorded[0]

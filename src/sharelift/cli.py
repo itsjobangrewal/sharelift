@@ -1,0 +1,280 @@
+"""Command-line interface for sharelift."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from sharelift.client import SharePointV2Client
+from sharelift.curl_parser import CurlTarget, parse_curl_or_url, redact_token
+from sharelift.sync import SyncStats, inspect_tree, sync_tree
+
+_ACCESS_TOKEN_QUERY_RE = re.compile(r"(access_token=)([^&\s'\"]+)", re.IGNORECASE)
+
+
+def _sanitize_text(text: str, token: str | None = None) -> str:
+    """Ensure raw access tokens are never leaked in CLI output or error messages."""
+    sanitized = _ACCESS_TOKEN_QUERY_RE.sub(r"\1<redacted>", text)
+    if token:
+        sanitized = sanitized.replace(token, redact_token(token))
+    return sanitized
+
+
+def _format_expiry(expires_at: int | None) -> tuple[bool | None, str]:
+    """Return (is_expired, human_status) for an optional Unix timestamp."""
+    if expires_at is None:
+        return None, "unknown"
+    dt = datetime.fromtimestamp(expires_at, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    now = int(time.time())
+    if expires_at <= now:
+        return True, f"expired ({dt})"
+    remaining = expires_at - now
+    return False, f"valid (expires {dt}, in {remaining}s)"
+
+
+def _read_text_input(inline: str | None, file_path: str | None, *, label: str) -> str:
+    """Read input from an inline string, a file path, or stdin."""
+    if inline is not None:
+        return inline
+    if file_path is not None:
+        return Path(file_path).read_text(encoding="utf-8")
+    if not sys.stdin.isatty():
+        data = sys.stdin.read()
+        if data.strip():
+            return data
+    raise ValueError(f"Provide {label} via inline flag, file flag, or stdin.")
+
+
+def _resolve_target(args: argparse.Namespace) -> tuple[str, str, str]:
+    """Resolve (drive_base, token, root_item_id) from CLI arguments."""
+    has_curl = (
+        getattr(args, "curl", None) is not None
+        or getattr(args, "curl_file", None) is not None
+    )
+    has_direct = (
+        getattr(args, "drive_url", None) is not None
+        or getattr(args, "token", None) is not None
+    )
+
+    if has_curl and has_direct:
+        raise ValueError("Use either --curl/--curl-file or --drive-url/--token, not both.")
+
+    if has_direct:
+        if not args.drive_url or not args.token:
+            raise ValueError(
+                "Both --drive-url and --token are required when specifying a drive directly."
+            )
+        drive_base = args.drive_url.rstrip("/")
+        token = args.token
+        root_id = args.root_id or "root"
+        return drive_base, token, root_id
+
+    if has_curl:
+        raw = _read_text_input(args.curl, args.curl_file, label="--curl or --curl-file")
+        target: CurlTarget = parse_curl_or_url(raw)
+        root_id = args.root_id or target.item_id
+        return target.drive_base, target.token, root_id
+
+    if not sys.stdin.isatty():
+        raw = sys.stdin.read()
+        if raw.strip():
+            target = parse_curl_or_url(raw)
+            root_id = args.root_id or target.item_id
+            return target.drive_base, target.token, root_id
+
+    raise ValueError("Provide --curl, --curl-file, or --drive-url with --token.")
+
+
+def _add_auth_args(parser: argparse.ArgumentParser) -> None:
+    """Add shared SharePoint target/auth arguments to inspect and sync subparsers."""
+    curl_group = parser.add_mutually_exclusive_group()
+    curl_group.add_argument("--curl", help="Pasted SharePoint _api/v2.0 cURL command or URL.")
+    curl_group.add_argument(
+        "--curl-file",
+        help="Path to a file containing the cURL command or URL.",
+    )
+    parser.add_argument("--drive-url", help="SharePoint _api/v2.0/drives/<driveId> base URL.")
+    parser.add_argument("--token", help="SharePoint access_token (used with --drive-url).")
+    parser.add_argument(
+        "--root-id",
+        default=None,
+        help="Override root item ID (defaults to cURL item or 'root').",
+    )
+
+
+def _cmd_parse_curl(args: argparse.Namespace) -> int:
+    raw = _read_text_input(args.input, args.file, label="--input or --file")
+    target = parse_curl_or_url(raw)
+    expired, expiry_status = _format_expiry(target.expires_at)
+    redacted = redact_token(target.token)
+
+    if args.json:
+        payload = {
+            "drive_base": target.drive_base,
+            "item_id": target.item_id,
+            "token": redacted,
+            "expires_at": target.expires_at,
+            "expired": expired,
+            "expiry_status": expiry_status,
+        }
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"drive_base: {target.drive_base}")
+        print(f"item_id:    {target.item_id}")
+        print(f"token:      {redacted}")
+        print(f"expiry:     {expiry_status}")
+    return 0
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    drive_base, token, root_id = _resolve_target(args)
+    client = SharePointV2Client(drive_base, token)
+    try:
+        info: dict[str, Any] = inspect_tree(client, root_item_id=root_id)
+    except Exception as exc:
+        raise RuntimeError(_sanitize_text(str(exc), token)) from exc
+
+    file_count = int(info.get("file_count", info.get("files", 0)))
+    folder_count = int(info.get("folder_count", info.get("folders", 0)))
+    total_bytes = int(info.get("total_bytes", info.get("bytes", 0)))
+    total_gb = float(info.get("total_gb", total_bytes / (1024**3)))
+
+    if args.json:
+        payload = {
+            "drive_base": drive_base,
+            "root_id": root_id,
+            "file_count": file_count,
+            "folder_count": folder_count,
+            "total_bytes": total_bytes,
+            "total_gb": round(total_gb, 4),
+        }
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"drive_base:   {drive_base}")
+        print(f"root_id:      {root_id}")
+        print(f"files:        {file_count}")
+        print(f"folders:      {folder_count}")
+        print(f"total_size:   {total_gb:.4f} GB ({total_bytes} bytes)")
+    return 0
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
+    drive_base, token, root_id = _resolve_target(args)
+    client = SharePointV2Client(drive_base, token)
+
+    def _on_progress(event: dict[str, Any] | str, *cb_args: Any, **cb_kwargs: Any) -> None:
+        if isinstance(event, dict):
+            status = event.get("status", "")
+            rel_path = event.get("rel_path", "")
+            if rel_path:
+                line = f"[{status}] {rel_path}" if status else str(rel_path)
+                if "error" in event:
+                    line = f"{line}: {_sanitize_text(str(event['error']), token)}"
+                print(line)
+        elif cb_kwargs:
+            status = cb_kwargs.get("status", "")
+            rel_path = cb_kwargs.get("rel_path", "")
+            if rel_path:
+                print(f"[{status}] {rel_path}" if status else str(rel_path))
+        elif cb_args:
+            print(f"[{event}] {cb_args[0]}")
+        else:
+            print(str(event))
+
+    try:
+        stats: SyncStats = sync_tree(
+            client,
+            dest_dir=args.dest,
+            root_item_id=root_id,
+            concurrency=args.concurrency,
+            dry_run=args.dry_run,
+            failed_manifest=args.failed_manifest,
+            progress_cb=_on_progress,
+        )
+    except Exception as exc:
+        raise RuntimeError(_sanitize_text(str(exc), token)) from exc
+
+    mode = "Dry run complete" if args.dry_run else "Sync complete"
+    print(
+        f"{mode}: {stats.transferred_files} transferred, "
+        f"{stats.skipped_files} skipped, "
+        f"{stats.failed_files} failed "
+        f"(total {stats.total_files} files, {stats.transferred_bytes} bytes "
+        f"in {stats.elapsed_seconds:.2f}s)"
+    )
+    return 1 if stats.failed_files > 0 else 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the top-level ArgumentParser for sharelift."""
+    parser = argparse.ArgumentParser(
+        prog="sharelift",
+        description="Lift files out of OAuth-locked SharePoint / OneDrive for Business.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_parse = subparsers.add_parser(
+        "parse-curl",
+        help="Parse a SharePoint _api/v2.0 cURL command or URL and inspect token expiry.",
+    )
+    parse_group = p_parse.add_mutually_exclusive_group()
+    parse_group.add_argument("--input", help="Inline cURL command or URL.")
+    parse_group.add_argument("--file", help="Path to a file containing the cURL command or URL.")
+    p_parse.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_parse.set_defaults(func=_cmd_parse_curl)
+
+    p_inspect = subparsers.add_parser(
+        "inspect",
+        help="Walk a SharePoint folder tree and report file/folder counts and total GB.",
+    )
+    _add_auth_args(p_inspect)
+    p_inspect.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_inspect.set_defaults(func=_cmd_inspect)
+
+    p_sync = subparsers.add_parser(
+        "sync",
+        help="Concurrently sync a SharePoint folder tree to a local directory.",
+    )
+    p_sync.add_argument("--dest", required=True, help="Destination directory.")
+    _add_auth_args(p_sync)
+    p_sync.add_argument(
+        "--concurrency",
+        type=int,
+        default=8,
+        help="Number of worker threads (default: 8).",
+    )
+    p_sync.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Inspect and plan without downloading files.",
+    )
+    p_sync.add_argument(
+        "--failed-manifest",
+        default=None,
+        metavar="PATH",
+        help="Write failed items JSON manifest to PATH (e.g. failed.json).",
+    )
+    p_sync.set_defaults(func=_cmd_sync)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for sharelift."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except Exception as exc:
+        print(f"error: {_sanitize_text(str(exc))}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

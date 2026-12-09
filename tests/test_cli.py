@@ -1,0 +1,162 @@
+"""Tests for sharelift.cli."""
+
+from __future__ import annotations
+
+import base64
+import json
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import pytest
+
+from sharelift.cli import main
+
+
+def _make_jwt(exp: int) -> str:
+    header = base64.urlsafe_b64encode(b'{"alg":"RS256"}').rstrip(b"=").decode("ascii")
+    payload = (
+        base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode("utf-8"))
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    return f"{header}.{payload}.sig_secret_tail_9999"
+
+
+class _CliMockServer:
+    def __init__(self) -> None:
+        self.tree: dict[str, list[dict[str, Any]]] = {}
+        server_ref = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                path = urlparse(self.path).path
+                if path.endswith("/root/children"):
+                    body = {"value": server_ref.tree.get("root", [])}
+                    payload = json.dumps(body).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if "/items/" in path and path.endswith("/children"):
+                    item_id = path.split("/items/")[1].split("/children")[0]
+                    body = {"value": server_ref.tree.get(item_id, [])}
+                    payload = json.dumps(body).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def base_url(self) -> str:
+        host, port = self._httpd.server_address
+        return f"http://{host}:{port}"
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+
+
+@pytest.fixture
+def cli_server() -> Iterator[_CliMockServer]:
+    srv = _CliMockServer()
+    try:
+        yield srv
+    finally:
+        srv.close()
+
+
+def test_cli_parse_curl_json_and_text_redact_token(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    raw_token = _make_jwt(1893456000)
+    curl_cmd = (
+        "curl 'https://contoso.sharepoint.com/_api/v2.0/drives/drv-cli"
+        f"/items/folder1/children?access_token={raw_token}'"
+    )
+
+    rc = main(["parse-curl", "--input", curl_cmd, "--json"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert raw_token not in captured.out
+    assert raw_token not in captured.err
+
+    data = json.loads(captured.out)
+    assert data["drive_base"] == "https://contoso.sharepoint.com/_api/v2.0/drives/drv-cli"
+    assert data["item_id"] == "folder1"
+    assert data["token"] == f"{raw_token[:4]}...{raw_token[-4:]}"
+    assert data["expires_at"] == 1893456000
+
+    rc_text = main(["parse-curl", "--input", curl_cmd])
+    assert rc_text == 0
+    captured_text = capsys.readouterr()
+    assert raw_token not in captured_text.out
+    assert f"{raw_token[:4]}...{raw_token[-4:]}" in captured_text.out
+
+
+def test_cli_inspect_json(
+    cli_server: _CliMockServer,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    raw_token = _make_jwt(1893456000)
+    cli_server.tree["root"] = [
+        {"id": "d1", "name": "photos", "folder": {"childCount": 0}},
+        {"id": "f1", "name": "a.txt", "size": 1024, "@content.downloadUrl": "https://cdn/a"},
+    ]
+    drive_url = f"{cli_server.base_url}/_api/v2.0/drives/drv-inspect"
+
+    rc = main(["inspect", "--drive-url", drive_url, "--token", raw_token, "--json"])
+    assert rc == 0
+
+    captured = capsys.readouterr()
+    assert raw_token not in captured.out
+    assert raw_token not in captured.err
+
+    payload = json.loads(captured.out)
+    assert payload["drive_base"] == drive_url
+    assert payload["root_id"] == "root"
+    assert payload["file_count"] == 1
+    assert payload["folder_count"] == 1
+    assert payload["total_bytes"] == 1024
+
+
+def test_cli_sync_dry_run_redacts_token_and_writes_no_files(
+    cli_server: _CliMockServer,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    raw_token = _make_jwt(1893456000)
+    cli_server.tree["root"] = [
+        {"id": "f1", "name": "hello.txt", "size": 512, "@content.downloadUrl": "https://cdn/h"},
+    ]
+    curl_url = (
+        f"{cli_server.base_url}/_api/v2.0/drives/drv-sync/root/children"
+        f"?access_token={raw_token}"
+    )
+    dest = tmp_path / "sync_out"
+
+    rc = main(["sync", "--dest", str(dest), "--curl", curl_url, "--dry-run"])
+    assert rc == 0
+
+    captured = capsys.readouterr()
+    assert raw_token not in captured.out
+    assert raw_token not in captured.err
+    assert "[dry_run] hello.txt" in captured.out
+    assert "Dry run complete:" in captured.out
+    assert not dest.exists()
