@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import threading
 from collections.abc import Iterator
@@ -29,11 +30,20 @@ def _make_jwt(exp: int) -> str:
 class _CliMockServer:
     def __init__(self) -> None:
         self.tree: dict[str, list[dict[str, Any]]] = {}
+        self.item_refresh: dict[str, str] = {}
+        self.file_blobs: dict[str, bytes] = {}
         server_ref = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
                 path = urlparse(self.path).path
+                if path in server_ref.file_blobs:
+                    blob = server_ref.file_blobs[path]
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(blob)))
+                    self.end_headers()
+                    self.wfile.write(blob)
+                    return
                 if path.endswith("/root/children"):
                     body = {"value": server_ref.tree.get("root", [])}
                     payload = json.dumps(body).encode("utf-8")
@@ -53,6 +63,19 @@ class _CliMockServer:
                     self.end_headers()
                     self.wfile.write(payload)
                     return
+                if "/items/" in path:
+                    item_id = path.split("/items/")[1]
+                    dl = server_ref.item_refresh.get(item_id)
+                    if dl:
+                        payload = json.dumps(
+                            {"id": item_id, "@content.downloadUrl": dl}
+                        ).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
                 self.send_response(404)
                 self.end_headers()
 
@@ -160,3 +183,127 @@ def test_cli_sync_dry_run_redacts_token_and_writes_no_files(
     assert "[dry_run] hello.txt" in captured.out
     assert "Dry run complete:" in captured.out
     assert not dest.exists()
+
+
+def test_cli_inspect_include_exclude_and_sync_verify_hash_quiet(
+    cli_server: _CliMockServer,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    raw_token = _make_jwt(1893456000)
+    data = b"cli-verified-bytes"
+    sha256_hex = hashlib.sha256(data).hexdigest()
+
+    cli_server.tree["root"] = [
+        {
+            "id": "f1",
+            "name": "keep.txt",
+            "size": len(data),
+            "@content.downloadUrl": f"{cli_server.base_url}/dl/f1",
+            "file": {"hashes": {"sha256Hash": sha256_hex}},
+        },
+        {
+            "id": "f2",
+            "name": "ignore.txt",
+            "size": 100,
+            "@content.downloadUrl": f"{cli_server.base_url}/dl/f2",
+        },
+    ]
+    cli_server.file_blobs["/dl/f1"] = data
+    drive_url = f"{cli_server.base_url}/_api/v2.0/drives/drv-filt"
+
+    rc_ins = main(
+        [
+            "inspect",
+            "--drive-url",
+            drive_url,
+            "--token",
+            raw_token,
+            "--include",
+            "*.txt",
+            "--exclude",
+            "ignore*",
+            "--json",
+        ]
+    )
+    assert rc_ins == 0
+    ins_out = capsys.readouterr().out
+    assert raw_token not in ins_out
+    assert json.loads(ins_out)["file_count"] == 1
+
+    dest = tmp_path / "quiet_out"
+    rc_sync = main(
+        [
+            "sync",
+            "--dest",
+            str(dest),
+            "--drive-url",
+            drive_url,
+            "--token",
+            raw_token,
+            "--include",
+            "*.txt",
+            "--exclude",
+            "ignore*",
+            "--verify-hash",
+            "--quiet",
+        ]
+    )
+    assert rc_sync == 0
+    sync_out = capsys.readouterr().out
+    assert raw_token not in sync_out
+    assert "[transferred]" not in sync_out
+    assert "Sync complete: 1 transferred" in sync_out
+    assert (dest / "keep.txt").read_bytes() == data
+    assert not (dest / "ignore.txt").exists()
+
+
+def test_cli_retry_subcommand(
+    cli_server: _CliMockServer,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    raw_token = _make_jwt(1893456000)
+    payload = b"retry-cli-payload"
+    sha256_hex = hashlib.sha256(payload).hexdigest()
+
+    cli_server.item_refresh["r1"] = f"{cli_server.base_url}/dl/r1"
+    cli_server.file_blobs["/dl/r1"] = payload
+
+    manifest = tmp_path / "failed.json"
+    manifest.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "r1",
+                    "rel_path": "sub/retried.bin",
+                    "size": len(payload),
+                    "hashes": {"sha256Hash": sha256_hex},
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    dest = tmp_path / "retry_cli_out"
+    drive_url = f"{cli_server.base_url}/_api/v2.0/drives/drv-retry"
+    rc = main(
+        [
+            "retry",
+            "--failed-manifest",
+            str(manifest),
+            "--dest",
+            str(dest),
+            "--drive-url",
+            drive_url,
+            "--token",
+            raw_token,
+            "--verify-hash",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert raw_token not in captured.out
+    assert raw_token not in captured.err
+    assert "Retry complete: 1 transferred, 0 skipped, 0 failed" in captured.out
+    assert (dest / "sub" / "retried.bin").read_bytes() == payload

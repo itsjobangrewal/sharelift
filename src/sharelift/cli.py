@@ -13,7 +13,7 @@ from typing import Any
 
 from sharelift.client import SharePointV2Client
 from sharelift.curl_parser import CurlTarget, parse_curl_or_url, redact_token
-from sharelift.sync import SyncStats, inspect_tree, sync_tree
+from sharelift.sync import SyncStats, inspect_tree, retry_failed, sync_tree
 
 _ACCESS_TOKEN_QUERY_RE = re.compile(r"(access_token=)([^&\s'\"]+)", re.IGNORECASE)
 
@@ -132,11 +132,79 @@ def _cmd_parse_curl(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_filter_args(parser: argparse.ArgumentParser) -> None:
+    """Add repeatable --include and --exclude glob filter arguments."""
+    parser.add_argument(
+        "--include",
+        action="append",
+        default=None,
+        metavar="GLOB",
+        help="Include only relative paths matching GLOB (repeatable).",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=None,
+        metavar="GLOB",
+        help="Exclude relative paths matching GLOB (repeatable; wins over --include).",
+    )
+
+
+def _make_progress_cb(token: str, quiet: bool):
+    """Build a progress callback that prints live GB, MB/s, and ETA unless quiet."""
+    if quiet:
+        return None
+
+    def _on_progress(event: dict[str, Any] | str, *cb_args: Any, **cb_kwargs: Any) -> None:
+        if isinstance(event, dict):
+            status = event.get("status", "")
+            rel_path = event.get("rel_path", "")
+            if not rel_path:
+                return
+            line = f"[{status}] {rel_path}" if status else str(rel_path)
+            if "transferred_bytes" in event and "total_bytes" in event:
+                tx_gb = float(event["transferred_bytes"]) / (1024**3)
+                tot_gb = float(event["total_bytes"]) / (1024**3)
+                mb_s = float(event.get("mb_per_sec", 0.0))
+                eta = float(event.get("eta_seconds", 0.0))
+                line = f"{line} | {tx_gb:.3f}/{tot_gb:.3f} GB | {mb_s:.2f} MB/s | ETA {eta:.1f}s"
+            if "error" in event:
+                line = f"{line}: {_sanitize_text(str(event['error']), token)}"
+            print(line)
+        elif cb_kwargs:
+            status = cb_kwargs.get("status", "")
+            rel_path = cb_kwargs.get("rel_path", "")
+            if rel_path:
+                print(f"[{status}] {rel_path}" if status else str(rel_path))
+        elif cb_args:
+            print(f"[{event}] {cb_args[0]}")
+        else:
+            print(str(event))
+
+    return _on_progress
+
+
+def _print_sync_summary(mode: str, stats: SyncStats) -> None:
+    """Print final sync or retry summary line."""
+    print(
+        f"{mode}: {stats.transferred_files} transferred, "
+        f"{stats.skipped_files} skipped, "
+        f"{stats.failed_files} failed "
+        f"(total {stats.total_files} files, {stats.transferred_bytes} bytes "
+        f"in {stats.elapsed_seconds:.2f}s)"
+    )
+
+
 def _cmd_inspect(args: argparse.Namespace) -> int:
     drive_base, token, root_id = _resolve_target(args)
     client = SharePointV2Client(drive_base, token)
     try:
-        info: dict[str, Any] = inspect_tree(client, root_item_id=root_id)
+        info: dict[str, Any] = inspect_tree(
+            client,
+            root_item_id=root_id,
+            include=args.include,
+            exclude=args.exclude,
+        )
     except Exception as exc:
         raise RuntimeError(_sanitize_text(str(exc), token)) from exc
 
@@ -167,25 +235,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 def _cmd_sync(args: argparse.Namespace) -> int:
     drive_base, token, root_id = _resolve_target(args)
     client = SharePointV2Client(drive_base, token)
-
-    def _on_progress(event: dict[str, Any] | str, *cb_args: Any, **cb_kwargs: Any) -> None:
-        if isinstance(event, dict):
-            status = event.get("status", "")
-            rel_path = event.get("rel_path", "")
-            if rel_path:
-                line = f"[{status}] {rel_path}" if status else str(rel_path)
-                if "error" in event:
-                    line = f"{line}: {_sanitize_text(str(event['error']), token)}"
-                print(line)
-        elif cb_kwargs:
-            status = cb_kwargs.get("status", "")
-            rel_path = cb_kwargs.get("rel_path", "")
-            if rel_path:
-                print(f"[{status}] {rel_path}" if status else str(rel_path))
-        elif cb_args:
-            print(f"[{event}] {cb_args[0]}")
-        else:
-            print(str(event))
+    progress_cb = _make_progress_cb(token, args.quiet)
 
     try:
         stats: SyncStats = sync_tree(
@@ -195,19 +245,38 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             concurrency=args.concurrency,
             dry_run=args.dry_run,
             failed_manifest=args.failed_manifest,
-            progress_cb=_on_progress,
+            progress_cb=progress_cb,
+            include=args.include,
+            exclude=args.exclude,
+            verify_hash=args.verify_hash,
         )
     except Exception as exc:
         raise RuntimeError(_sanitize_text(str(exc), token)) from exc
 
     mode = "Dry run complete" if args.dry_run else "Sync complete"
-    print(
-        f"{mode}: {stats.transferred_files} transferred, "
-        f"{stats.skipped_files} skipped, "
-        f"{stats.failed_files} failed "
-        f"(total {stats.total_files} files, {stats.transferred_bytes} bytes "
-        f"in {stats.elapsed_seconds:.2f}s)"
-    )
+    _print_sync_summary(mode, stats)
+    return 1 if stats.failed_files > 0 else 0
+
+
+def _cmd_retry(args: argparse.Namespace) -> int:
+    drive_base, token, _root_id = _resolve_target(args)
+    client = SharePointV2Client(drive_base, token)
+    progress_cb = _make_progress_cb(token, args.quiet)
+
+    try:
+        stats: SyncStats = retry_failed(
+            client,
+            failed_manifest_path=args.failed_manifest,
+            dest_dir=args.dest,
+            concurrency=args.concurrency,
+            verify_hash=args.verify_hash,
+            failed_manifest=args.out_manifest,
+            progress_cb=progress_cb,
+        )
+    except Exception as exc:
+        raise RuntimeError(_sanitize_text(str(exc), token)) from exc
+
+    _print_sync_summary("Retry complete", stats)
     return 1 if stats.failed_files > 0 else 0
 
 
@@ -234,6 +303,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Walk a SharePoint folder tree and report file/folder counts and total GB.",
     )
     _add_auth_args(p_inspect)
+    _add_filter_args(p_inspect)
     p_inspect.add_argument("--json", action="store_true", help="Output result as JSON.")
     p_inspect.set_defaults(func=_cmd_inspect)
 
@@ -243,6 +313,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sync.add_argument("--dest", required=True, help="Destination directory.")
     _add_auth_args(p_sync)
+    _add_filter_args(p_sync)
     p_sync.add_argument(
         "--concurrency",
         type=int,
@@ -255,12 +326,58 @@ def build_parser() -> argparse.ArgumentParser:
         help="Inspect and plan without downloading files.",
     )
     p_sync.add_argument(
+        "--verify-hash",
+        action="store_true",
+        help="Verify sha256Hash/sha1Hash on existing and downloaded files when available.",
+    )
+    p_sync.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress per-file progress output.",
+    )
+    p_sync.add_argument(
         "--failed-manifest",
         default=None,
         metavar="PATH",
         help="Write failed items JSON manifest to PATH (e.g. failed.json).",
     )
     p_sync.set_defaults(func=_cmd_sync)
+
+    p_retry = subparsers.add_parser(
+        "retry",
+        help="Retry failed items from a failed-manifest JSON file without re-walking the tree.",
+    )
+    p_retry.add_argument(
+        "--failed-manifest",
+        required=True,
+        metavar="PATH",
+        help="Path to the failed items JSON manifest.",
+    )
+    p_retry.add_argument("--dest", required=True, help="Destination directory.")
+    _add_auth_args(p_retry)
+    p_retry.add_argument(
+        "--concurrency",
+        type=int,
+        default=8,
+        help="Number of worker threads (default: 8).",
+    )
+    p_retry.add_argument(
+        "--verify-hash",
+        action="store_true",
+        help="Verify sha256Hash/sha1Hash on existing and downloaded files when available.",
+    )
+    p_retry.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress per-file progress output.",
+    )
+    p_retry.add_argument(
+        "--out-manifest",
+        default=None,
+        metavar="PATH",
+        help="Write any still-failing items JSON manifest to PATH.",
+    )
+    p_retry.set_defaults(func=_cmd_retry)
 
     return parser
 

@@ -1,5 +1,7 @@
 # sharelift
 
+[![CI](https://github.com/itsjobangrewal/sharelift/actions/workflows/ci.yml/badge.svg)](https://github.com/itsjobangrewal/sharelift/actions/workflows/ci.yml)
+
 **Lift your files out of OAuth-locked SharePoint / OneDrive for Business — no Azure AD app required.**
 
 ---
@@ -18,7 +20,8 @@ Many university and enterprise Microsoft 365 tenants block third-party OAuth app
 - **Resumable & atomic** — streams to temporary `.part` files and skips files already on disk with matching byte size.
 - **Concurrent & resilient** — configurable worker pool, `429 Retry-After` / `5xx` exponential backoff, and automatic `@content.downloadUrl` refresh on `401`/`403`.
 - **Token-safe by design** — raw tokens are never written to disk or printed to stdout/stderr (`redact_token()` everywhere).
-- **Failure manifest** — optionally writes a `failed.json` report if any files fail so nothing is silently lost.
+- **Filtered & verifiable** — `--include` / `--exclude` glob filters and optional `--verify-hash` (`sha256Hash` / `sha1Hash`) integrity checks.
+- **Failure manifest & retry** — optionally writes a `failed.json` report and lets you retry only failed items via `sharelift retry`.
 
 ---
 
@@ -27,7 +30,7 @@ Many university and enterprise Microsoft 365 tenants block third-party OAuth app
 ### Install
 
 ```bash
-pip install sharelift
+pip install git+https://github.com/itsjobangrewal/sharelift.git
 ```
 
 Or for local development:
@@ -74,31 +77,52 @@ Walk the folder hierarchy and print file count, folder count, and total size in 
 sharelift inspect --curl-file curl.txt
 ```
 
-You can also pass `--drive-url` and `--token` explicitly, override `--root-id`, or output JSON with `--json`:
+You can also pass `--drive-url` and `--token` explicitly, filter paths with `--include` / `--exclude` (repeatable globs; `--exclude` wins if both match), override `--root-id`, or output JSON with `--json`:
 
 ```bash
 sharelift inspect \
   --drive-url "https://contoso.sharepoint.com/sites/TeamSite/_api/v2.0/drives/b!exampleDriveId" \
   --token "$SHARELIFT_TOKEN" \
   --root-id root \
+  --include "*.pdf" \
+  --exclude "Archive/*" \
   --json
 ```
 
 ### 3. Sync Files to Disk
 
-Download the folder tree concurrently with progress output:
+Download the folder tree concurrently with live progress (`transferred/total GB | MB/s | ETA`), optional hash verification, and glob filters:
 
 ```bash
-sharelift sync --dest ./my-backup --curl-file curl.txt --concurrency 8 --failed-manifest failed.json
+sharelift sync \
+  --dest ./my-backup \
+  --curl-file curl.txt \
+  --concurrency 8 \
+  --verify-hash \
+  --exclude "*.tmp" \
+  --failed-manifest failed.json
 ```
 
-Preview what would be downloaded without writing files:
+Preview what would be downloaded without writing files (or pass `--quiet` to suppress per-file progress):
 
 ```bash
 sharelift sync --dest ./my-backup --curl-file curl.txt --dry-run
 ```
 
 `sharelift sync` exits with code `0` when all files succeed (or are skipped) and `1` if any files fail.
+
+### 4. Retry Failed Files
+
+If a sync run recorded failures in `failed.json` (for example, after a token expired), grab a fresh cURL and retry only those failed items without re-walking the entire tree:
+
+```bash
+sharelift retry \
+  --failed-manifest failed.json \
+  --dest ./my-backup \
+  --curl-file fresh_curl.txt \
+  --verify-hash \
+  --out-manifest still_failed.json
+```
 
 ---
 

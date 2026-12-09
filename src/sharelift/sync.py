@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fnmatch
+import hashlib
 import json
 import os
 import shutil
@@ -45,12 +47,85 @@ def _safe_dest_path(dest_root: Path, rel_path: str) -> Path:
     return candidate
 
 
-def inspect_tree(client: SharePointV2Client, root_item_id: str = "root") -> dict[str, Any]:
+def _matches_filters(
+    rel_path: str,
+    include: list[str] | None,
+    exclude: list[str] | None,
+) -> bool:
+    """Return True if rel_path passes include/exclude fnmatch glob filters."""
+    if exclude and any(fnmatch.fnmatch(rel_path, pat) for pat in exclude):
+        return False
+    if include:
+        return any(fnmatch.fnmatch(rel_path, pat) for pat in include)
+    return True
+
+
+def _filter_entries(
+    files: list[dict[str, Any]],
+    include: list[str] | None = None,
+    exclude: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Filter file entries by include/exclude glob patterns."""
+    if not include and not exclude:
+        return files
+    return [f for f in files if _matches_filters(str(f["rel_path"]), include, exclude)]
+
+
+def _select_hash_spec(hashes: dict[str, Any] | None) -> tuple[str, str] | None:
+    """Pick preferred (algorithm, expected_hex) from SharePoint file hashes."""
+    if not isinstance(hashes, dict):
+        return None
+    sha256 = hashes.get("sha256Hash")
+    if isinstance(sha256, str) and sha256.strip():
+        return ("sha256", sha256.strip().lower())
+    sha1 = hashes.get("sha1Hash")
+    if isinstance(sha1, str) and sha1.strip():
+        return ("sha1", sha1.strip().lower())
+    return None
+
+
+def _compute_file_hash(path: Path, algo: str, chunk_size: int = 1024 * 1024) -> str:
+    """Compute lowercase hex digest of a file."""
+    hasher = hashlib.new(algo)
+    with path.open("rb") as fh:
+        while chunk := fh.read(chunk_size):
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
+def _existing_matches(
+    dest_path: Path,
+    expected_size: int,
+    hashes: dict[str, Any] | None,
+    verify_hash: bool,
+) -> bool:
+    """Check whether dest_path already matches expected size (and hash if verify_hash)."""
+    if not (dest_path.exists() and dest_path.is_file()):
+        return False
+    if dest_path.stat().st_size != expected_size:
+        return False
+    if not verify_hash:
+        return True
+    spec = _select_hash_spec(hashes)
+    if spec is None:
+        return True
+    algo, expected_hex = spec
+    return _compute_file_hash(dest_path, algo) == expected_hex
+
+
+def inspect_tree(
+    client: SharePointV2Client,
+    root_item_id: str = "root",
+    include: list[str] | None = None,
+    exclude: list[str] | None = None,
+) -> dict[str, Any]:
     """Walk the remote SharePoint tree and return summary counts and size."""
-    files, folder_count, total_bytes = client.walk_tree(root_item_id=root_item_id)
+    files, folder_count, _total_bytes = client.walk_tree(root_item_id=root_item_id)
+    filtered = _filter_entries(files, include=include, exclude=exclude)
+    total_bytes = sum(int(f.get("size") or 0) for f in filtered)
     return {
         "root_item_id": root_item_id,
-        "file_count": len(files),
+        "file_count": len(filtered),
         "folder_count": folder_count,
         "total_bytes": total_bytes,
         "total_gb": round(total_bytes / (1024**3), 4),
@@ -63,9 +138,11 @@ def _download_one(
     dest_path: Path,
     tmp_dir: Path,
     chunk_size: int,
+    verify_hash: bool = False,
 ) -> int:
     """Stream one file to a .part temp file, refreshing downloadUrl once on 401/403."""
     item_id = str(entry.get("id") or "")
+    rel_path = str(entry.get("rel_path") or "")
     download_url = entry.get("download_url")
     if not download_url:
         if not item_id:
@@ -73,6 +150,8 @@ def _download_one(
         download_url = client.get_download_url(item_id)
     if not download_url:
         raise RuntimeError(f"No @content.downloadUrl available for item {item_id!r}.")
+
+    hash_spec = _select_hash_spec(entry.get("hashes")) if verify_hash else None
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     fd, part_name = tempfile.mkstemp(prefix="dl_", suffix=".part", dir=str(tmp_dir))
@@ -94,11 +173,22 @@ def _download_one(
         with resp:
             resp.raise_for_status()
             written = 0
+            hasher = hashlib.new(hash_spec[0]) if hash_spec else None
             with part_path.open("wb") as fh:
                 for chunk in resp.iter_content(chunk_size=chunk_size):
                     if chunk:
                         fh.write(chunk)
                         written += len(chunk)
+                        if hasher is not None:
+                            hasher.update(chunk)
+
+        if hash_spec is not None and hasher is not None:
+            actual_hex = hasher.hexdigest().lower()
+            if actual_hex != hash_spec[1]:
+                raise ValueError(
+                    f"Hash mismatch ({hash_spec[0]}) for {rel_path}: "
+                    f"expected {hash_spec[1]}, got {actual_hex}"
+                )
 
         try:
             os.replace(part_path, dest_path)
@@ -111,20 +201,49 @@ def _download_one(
         raise
 
 
-def sync_tree(
+def _build_progress_event(
+    status: str,
+    rel_path: str,
+    size: int,
+    transferred_bytes: int,
+    target_bytes: int,
+    start_time: float,
+    error: str | None = None,
+) -> dict[str, Any]:
+    """Construct a progress callback payload with throughput and ETA when available."""
+    event: dict[str, Any] = {
+        "status": status,
+        "rel_path": rel_path,
+        "size": size,
+    }
+    if error is not None:
+        event["error"] = error
+    if transferred_bytes > 0:
+        elapsed = max(1e-6, time.monotonic() - start_time)
+        bytes_per_sec = transferred_bytes / elapsed
+        event["transferred_bytes"] = transferred_bytes
+        event["total_bytes"] = target_bytes
+        event["mb_per_sec"] = round(bytes_per_sec / (1024 * 1024), 2)
+        remaining_bytes = max(0, target_bytes - transferred_bytes)
+        event["eta_seconds"] = round(remaining_bytes / bytes_per_sec, 1)
+    return event
+
+
+def _run_sync_entries(
     client: SharePointV2Client,
+    files: list[dict[str, Any]],
     dest_dir: str,
-    root_item_id: str = "root",
     concurrency: int = 8,
     chunk_size: int = 4 * 1024 * 1024,
     dry_run: bool = False,
+    verify_hash: bool = False,
     failed_manifest: str | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> SyncStats:
-    """Synchronize a SharePoint drive tree to dest_dir."""
+    """Execute sync over a prepared list of file entries."""
     start = time.monotonic()
-    files, _folder_count, total_bytes = client.walk_tree(root_item_id=root_item_id)
     dest_root = Path(dest_dir).resolve()
+    total_bytes = sum(int(f.get("size") or 0) for f in files)
 
     stats = SyncStats(
         total_files=len(files),
@@ -136,6 +255,7 @@ def sync_tree(
     for entry in files:
         rel_path = str(entry["rel_path"])
         expected_size = int(entry.get("size") or 0)
+        hashes = entry.get("hashes") if isinstance(entry.get("hashes"), dict) else {}
         try:
             dest_path = _safe_dest_path(dest_root, rel_path)
         except ValueError as exc:
@@ -146,39 +266,44 @@ def sync_tree(
                         "id": entry.get("id"),
                         "rel_path": rel_path,
                         "size": expected_size,
+                        "hashes": hashes,
                         "error": str(exc),
                     }
                 )
             continue
 
-        if (
-            dest_path.exists()
-            and dest_path.is_file()
-            and dest_path.stat().st_size == expected_size
-        ):
+        if _existing_matches(dest_path, expected_size, hashes, verify_hash):
             stats.skipped_files += 1
             if progress_cb is not None:
                 progress_cb(
-                    {
-                        "status": "skipped",
-                        "rel_path": rel_path,
-                        "size": expected_size,
-                    }
+                    _build_progress_event(
+                        "skipped",
+                        rel_path,
+                        expected_size,
+                        stats.transferred_bytes,
+                        total_bytes,
+                        start,
+                    )
                 )
             continue
 
         if dry_run:
             if progress_cb is not None:
                 progress_cb(
-                    {
-                        "status": "dry_run",
-                        "rel_path": rel_path,
-                        "size": expected_size,
-                    }
+                    _build_progress_event(
+                        "dry_run",
+                        rel_path,
+                        expected_size,
+                        stats.transferred_bytes,
+                        total_bytes,
+                        start,
+                    )
                 )
             continue
 
         to_download.append((entry, dest_path))
+
+    target_download_bytes = sum(int(e.get("size") or 0) for e, _ in to_download)
 
     if not dry_run and to_download:
         dest_root.mkdir(parents=True, exist_ok=True)
@@ -194,6 +319,7 @@ def sync_tree(
                         dest_path,
                         tmp_dir,
                         chunk_size,
+                        verify_hash,
                     ): entry
                     for entry, dest_path in to_download
                 }
@@ -202,18 +328,25 @@ def sync_tree(
                     entry = future_map[future]
                     rel_path = str(entry["rel_path"])
                     expected_size = int(entry.get("size") or 0)
+                    hashes = (
+                        entry.get("hashes") if isinstance(entry.get("hashes"), dict) else {}
+                    )
                     try:
                         written = future.result()
                         with lock:
                             stats.transferred_files += 1
                             stats.transferred_bytes += written
+                            transferred_now = stats.transferred_bytes
                         if progress_cb is not None:
                             progress_cb(
-                                {
-                                    "status": "transferred",
-                                    "rel_path": rel_path,
-                                    "size": written,
-                                }
+                                _build_progress_event(
+                                    "transferred",
+                                    rel_path,
+                                    written,
+                                    transferred_now,
+                                    target_download_bytes,
+                                    start,
+                                )
                             )
                     except Exception as exc:
                         with lock:
@@ -223,17 +356,22 @@ def sync_tree(
                                     "id": entry.get("id"),
                                     "rel_path": rel_path,
                                     "size": expected_size,
+                                    "hashes": hashes,
                                     "error": str(exc),
                                 }
                             )
+                            transferred_now = stats.transferred_bytes
                         if progress_cb is not None:
                             progress_cb(
-                                {
-                                    "status": "failed",
-                                    "rel_path": rel_path,
-                                    "size": expected_size,
-                                    "error": str(exc),
-                                }
+                                _build_progress_event(
+                                    "failed",
+                                    rel_path,
+                                    expected_size,
+                                    transferred_now,
+                                    target_download_bytes,
+                                    start,
+                                    error=str(exc),
+                                )
                             )
 
     stats.elapsed_seconds = round(time.monotonic() - start, 3)
@@ -247,3 +385,75 @@ def sync_tree(
         )
 
     return stats
+
+
+def sync_tree(
+    client: SharePointV2Client,
+    dest_dir: str,
+    root_item_id: str = "root",
+    concurrency: int = 8,
+    chunk_size: int = 4 * 1024 * 1024,
+    dry_run: bool = False,
+    failed_manifest: str | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    include: list[str] | None = None,
+    exclude: list[str] | None = None,
+    verify_hash: bool = False,
+) -> SyncStats:
+    """Synchronize a SharePoint drive tree to dest_dir."""
+    files, _folder_count, _total_bytes = client.walk_tree(root_item_id=root_item_id)
+    filtered = _filter_entries(files, include=include, exclude=exclude)
+    return _run_sync_entries(
+        client=client,
+        files=filtered,
+        dest_dir=dest_dir,
+        concurrency=concurrency,
+        chunk_size=chunk_size,
+        dry_run=dry_run,
+        verify_hash=verify_hash,
+        failed_manifest=failed_manifest,
+        progress_cb=progress_cb,
+    )
+
+
+def retry_failed(
+    client: SharePointV2Client,
+    failed_manifest_path: str,
+    dest_dir: str,
+    concurrency: int = 8,
+    chunk_size: int = 4 * 1024 * 1024,
+    verify_hash: bool = False,
+    failed_manifest: str | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+) -> SyncStats:
+    """Retry only the failed entries recorded in a failed_manifest JSON file."""
+    raw = Path(failed_manifest_path).read_text(encoding="utf-8")
+    data = json.loads(raw)
+    if not isinstance(data, list):
+        raise ValueError(f"Expected a JSON list in {failed_manifest_path!r}.")
+
+    entries: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict) or "rel_path" not in item:
+            raise ValueError(f"Invalid manifest entry in {failed_manifest_path!r}: {item!r}")
+        entries.append(
+            {
+                "id": item.get("id"),
+                "rel_path": item["rel_path"],
+                "size": int(item.get("size") or 0),
+                "download_url": item.get("download_url"),
+                "hashes": item.get("hashes") if isinstance(item.get("hashes"), dict) else {},
+            }
+        )
+
+    return _run_sync_entries(
+        client=client,
+        files=entries,
+        dest_dir=dest_dir,
+        concurrency=concurrency,
+        chunk_size=chunk_size,
+        dry_run=False,
+        verify_hash=verify_hash,
+        failed_manifest=failed_manifest,
+        progress_cb=progress_cb,
+    )

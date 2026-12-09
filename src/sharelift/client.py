@@ -134,12 +134,19 @@ class SharePointV2Client:
                 else:
                     size = int(item.get("size") or 0)
                     total_bytes += size
+                    file_meta = item.get("file")
+                    hashes = (
+                        file_meta.get("hashes", {})
+                        if isinstance(file_meta, dict)
+                        else {}
+                    )
                     file_entries.append(
                         {
                             "id": item.get("id"),
                             "rel_path": rel_path,
                             "size": size,
                             "download_url": item.get("@content.downloadUrl"),
+                            "hashes": hashes if isinstance(hashes, dict) else {},
                         }
                     )
 

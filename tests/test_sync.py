@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 from collections.abc import Iterator
@@ -13,7 +14,7 @@ from urllib.parse import urlparse
 import pytest
 
 from sharelift.client import SharePointV2Client
-from sharelift.sync import inspect_tree, sync_tree
+from sharelift.sync import inspect_tree, retry_failed, sync_tree
 
 
 class _SyncMockServer:
@@ -282,3 +283,213 @@ def test_failed_manifest_written_on_download_error(
     assert recorded[0]["id"] == "bad-item"
     assert recorded[0]["rel_path"] == "broken.zip"
     assert "error" in recorded[0]
+
+
+def test_include_exclude_glob_filters_in_inspect_and_sync(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+) -> None:
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    sync_server.tree_children["root"] = [
+        {"id": "sub", "name": "docs", "folder": {"childCount": 2}},
+        {
+            "id": "f1",
+            "name": "keep.txt",
+            "size": 5,
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/f1",
+        },
+        {
+            "id": "f2",
+            "name": "skip.log",
+            "size": 5,
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/f2",
+        },
+    ]
+    sync_server.tree_children["sub"] = [
+        {
+            "id": "f3",
+            "name": "guide.txt",
+            "size": 7,
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/f3",
+        },
+        {
+            "id": "f4",
+            "name": "secret.txt",
+            "size": 9,
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/f4",
+        },
+    ]
+    sync_server.file_blobs["/dl/f1"] = (200, b"hello")
+    sync_server.file_blobs["/dl/f2"] = (200, b"loggy")
+    sync_server.file_blobs["/dl/f3"] = (200, b"1234567")
+    sync_server.file_blobs["/dl/f4"] = (200, b"123456789")
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_glob")
+    # Exclude wins over include when both match (*secret* matches *.txt)
+    summary = inspect_tree(
+        client,
+        include=["*.txt", "docs/*.txt"],
+        exclude=["*secret*"],
+    )
+    assert summary["file_count"] == 2
+    assert summary["total_bytes"] == 12
+
+    dest = tmp_path / "filtered"
+    stats = sync_tree(
+        client,
+        str(dest),
+        include=["*.txt", "docs/*.txt"],
+        exclude=["*secret*"],
+    )
+    assert stats.total_files == 2
+    assert stats.transferred_files == 2
+    assert (dest / "keep.txt").read_bytes() == b"hello"
+    assert (dest / "docs" / "guide.txt").read_bytes() == b"1234567"
+    assert not (dest / "skip.log").exists()
+    assert not (dest / "docs" / "secret.txt").exists()
+
+
+def test_verify_hash_pass_redownload_existing_and_failure_on_mismatch(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+) -> None:
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    good_data = b"verified-sha256-content"
+    good_sha256 = hashlib.sha256(good_data).hexdigest().upper()
+    sha1_data = b"verified-sha1-content"
+    good_sha1 = hashlib.sha1(sha1_data).hexdigest()
+
+    dest = tmp_path / "hash_dest"
+    dest.mkdir()
+    # Existing file with matching size but wrong content -> must be re-downloaded
+    (dest / "stale.bin").write_bytes(b"X" * len(good_data))
+
+    sync_server.tree_children["root"] = [
+        {
+            "id": "h1",
+            "name": "stale.bin",
+            "size": len(good_data),
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/h1",
+            "file": {"hashes": {"sha256Hash": good_sha256}},
+        },
+        {
+            "id": "h2",
+            "name": "ok_sha1.bin",
+            "size": len(sha1_data),
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/h2",
+            "file": {"hashes": {"sha1Hash": good_sha1}},
+        },
+        {
+            "id": "h3",
+            "name": "corrupt.bin",
+            "size": 10,
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/h3",
+            "file": {"hashes": {"sha256Hash": "0" * 64}},
+        },
+    ]
+    sync_server.file_blobs["/dl/h1"] = (200, good_data)
+    sync_server.file_blobs["/dl/h2"] = (200, sha1_data)
+    sync_server.file_blobs["/dl/h3"] = (200, b"0123456789")
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_hash")
+    stats = sync_tree(client, str(dest), verify_hash=True)
+
+    assert stats.transferred_files == 2
+    assert stats.failed_files == 1
+    assert (dest / "stale.bin").read_bytes() == good_data
+    assert (dest / "ok_sha1.bin").read_bytes() == sha1_data
+    assert not (dest / "corrupt.bin").exists()
+    assert stats.failures[0]["rel_path"] == "corrupt.bin"
+    assert "Hash mismatch" in stats.failures[0]["error"]
+
+
+def test_retry_failed_transfers_without_calling_walk_tree(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    payload = b"recovered-file-bytes"
+    expected_sha256 = hashlib.sha256(payload).hexdigest()
+
+    sync_server.item_refresh["retry-1"] = f"{sync_server.base_url}/dl/retry-1"
+    sync_server.file_blobs["/dl/retry-1"] = (200, payload)
+
+    manifest = tmp_path / "failed.json"
+    manifest.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "retry-1",
+                    "rel_path": "nested/recovered.bin",
+                    "size": len(payload),
+                    "hashes": {"sha256Hash": expected_sha256},
+                    "error": "previous timeout",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_retry")
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("walk_tree must not be called by retry_failed")
+
+    monkeypatch.setattr(client, "walk_tree", _boom)
+
+    events: list[dict[str, Any]] = []
+    dest = tmp_path / "retry_out"
+    stats = retry_failed(
+        client,
+        str(manifest),
+        str(dest),
+        verify_hash=True,
+        progress_cb=events.append,
+    )
+
+    assert stats.total_files == 1
+    assert stats.transferred_files == 1
+    assert stats.failed_files == 0
+    assert (dest / "nested" / "recovered.bin").read_bytes() == payload
+    assert len(events) == 1
+    assert events[0]["status"] == "transferred"
+    assert "mb_per_sec" in events[0]
+    assert "eta_seconds" in events[0]
+
+
+def test_progress_cb_includes_mb_per_sec_and_eta_seconds(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+) -> None:
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    data = b"a" * 2048
+    sync_server.tree_children["root"] = [
+        {
+            "id": "p1",
+            "name": "one.bin",
+            "size": len(data),
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/p1",
+        },
+        {
+            "id": "p2",
+            "name": "two.bin",
+            "size": len(data),
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/p2",
+        },
+    ]
+    sync_server.file_blobs["/dl/p1"] = (200, data)
+    sync_server.file_blobs["/dl/p2"] = (200, data)
+
+    events: list[dict[str, Any]] = []
+    client = SharePointV2Client(drive_base=drive_base, token="tok_prog")
+    stats = sync_tree(client, str(tmp_path / "prog_out"), concurrency=1, progress_cb=events.append)
+
+    assert stats.transferred_files == 2
+    assert len(events) == 2
+    for ev in events:
+        assert ev["status"] == "transferred"
+        assert isinstance(ev["mb_per_sec"], float)
+        assert isinstance(ev["eta_seconds"], float)
+        assert ev["transferred_bytes"] > 0
+        assert ev["total_bytes"] == 4096

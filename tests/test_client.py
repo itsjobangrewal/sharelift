@@ -185,6 +185,7 @@ def test_walk_tree_nested_folders(mock_server: _MockSharePointServer) -> None:
                             "name": "deep.bin",
                             "size": 500,
                             "@content.downloadUrl": "https://cdn.example/deep",
+                            "file": {"hashes": {"sha256Hash": "ABCD"}},
                         }
                     ]
                 },
@@ -203,18 +204,21 @@ def test_walk_tree_nested_folders(mock_server: _MockSharePointServer) -> None:
             "rel_path": "readme.md",
             "size": 100,
             "download_url": "https://cdn.example/readme",
+            "hashes": {},
         },
         {
             "id": "file-a1",
             "rel_path": "docs/notes.txt",
             "size": 250,
             "download_url": "https://cdn.example/notes",
+            "hashes": {},
         },
         {
             "id": "file-b1",
             "rel_path": "docs/nested/deep.bin",
             "size": 500,
             "download_url": "https://cdn.example/deep",
+            "hashes": {"sha256Hash": "ABCD"},
         },
     ]
 
