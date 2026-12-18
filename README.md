@@ -144,6 +144,48 @@ sharelift retry \
 
 ---
 
+## End-to-End Example
+
+Below is a full worked flow using placeholder tenant and file names (`contoso.sharepoint.com`, `TeamSite`).
+
+### 1. Save your DevTools cURL and verify the token
+
+Save the copied cURL command to `curl.txt`, then run `parse-curl` to confirm the drive URL, root item ID, and token validity:
+
+```bash
+$ sharelift parse-curl --file curl.txt
+drive_base : https://contoso.sharepoint.com/sites/TeamSite/_api/v2.0/drives/b!exampleDriveId
+item_id    : 01EXAMPLEITEM
+token      : eyJ0eXAiOi...<redacted> (valid, expires in 54m)
+```
+
+### 2. Inspect the folder tree
+
+Check how many folders, files, and bytes are in the target folder before downloading:
+
+```bash
+$ sharelift inspect --curl-file curl.txt
+Scanning https://contoso.sharepoint.com/sites/TeamSite/_api/v2.0/drives/b!exampleDriveId (root: 01EXAMPLEITEM)...
+Folders : 4
+Files   : 18
+Total   : 142.6 MB
+```
+
+### 3. Sync to a local folder
+
+Download the tree to `./course-archive` with 4 concurrent workers:
+
+```bash
+$ sharelift sync --dest ./course-archive --curl-file curl.txt --concurrency 4
+Syncing 18 files (142.6 MB) -> ./course-archive
+  [18/18] 142.6 MB / 142.6 MB | 18.4 MB/s | ETA 0s
+Done: 18 downloaded, 0 skipped, 0 failed -> ./course-archive
+```
+
+Once finished, delete `curl.txt` so no short-lived browser credential remains on disk.
+
+---
+
 ## Security & Privacy
 
 - **Tokens are never saved to disk** by `sharelift` and are never printed in full to stdout or stderr.
