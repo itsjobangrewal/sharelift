@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import tempfile
 import threading
 import time
@@ -17,7 +16,10 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from sharelift.client import SharePointV2Client
+import requests
+
+from sharelift.client import SharePointV2Client, _retry_delay
+from sharelift.curl_parser import sanitize_text
 
 _SIZE_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*([a-zA-Z]*)\s*$")
 _SIZE_UNITS: dict[str, int] = {
@@ -280,18 +282,52 @@ def build_tree(
     }
 
 
+class _IncompleteDownloadError(RuntimeError):
+    """Raised when a downloaded body length does not match expected byte counts."""
+
+
+def _verify_download_size(
+    rel_path: str,
+    written: int,
+    resp: requests.Response,
+    expected_size: int | None,
+) -> None:
+    """Validate downloaded byte count against Content-Length and known entry size."""
+    content_encoding = (resp.headers.get("Content-Encoding") or "").strip().lower()
+    content_length_raw = resp.headers.get("Content-Length")
+    if content_length_raw is not None and content_encoding in ("", "identity"):
+        try:
+            content_length = int(content_length_raw.strip())
+        except ValueError:
+            content_length = None
+        if content_length is not None and written != content_length:
+            raise _IncompleteDownloadError(
+                f"Incomplete download for {rel_path}: "
+                f"received {written} bytes, expected Content-Length {content_length}"
+            )
+    if expected_size is not None and expected_size > 0 and written != expected_size:
+        raise _IncompleteDownloadError(
+            f"Size mismatch for {rel_path}: "
+            f"received {written} bytes, expected {expected_size}"
+        )
+
+
 def _download_one(
     client: SharePointV2Client,
     entry: dict[str, Any],
     dest_path: Path,
-    tmp_dir: Path,
     chunk_size: int,
     verify_hash: bool = False,
     rate_limiter: RateLimiter | None = None,
 ) -> int:
-    """Stream one file to a .part temp file, refreshing downloadUrl/token on 401/403."""
+    """Stream one file to a .part file beside dest_path with retries and size checks."""
+    if dest_path.exists() and dest_path.is_dir():
+        raise IsADirectoryError(f"Destination path is a directory: {dest_path}")
+
     item_id = str(entry.get("id") or "")
     rel_path = str(entry.get("rel_path") or "")
+    raw_size = entry.get("size")
+    expected_size = int(raw_size) if raw_size is not None else None
     download_url = entry.get("download_url")
     if not download_url:
         if not item_id:
@@ -303,43 +339,78 @@ def _download_one(
     hash_spec = _select_hash_spec(entry.get("hashes")) if verify_hash else None
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, part_name = tempfile.mkstemp(prefix="dl_", suffix=".part", dir=str(tmp_dir))
+    fd, part_name = tempfile.mkstemp(
+        prefix=".sharelift_", suffix=".part", dir=str(dest_path.parent)
+    )
     os.close(fd)
     part_path = Path(part_name)
 
-    try:
-        resp = client.session.get(download_url, stream=True, timeout=client.timeout)
-        if resp.status_code in (401, 403) and item_id:
-            failed_token = client.token
-            resp.close()
-            refreshed = client.get_download_url(item_id)
-            if not refreshed:
-                raise RuntimeError(
-                    f"Failed to refresh @content.downloadUrl for item {item_id!r} "
-                    f"after HTTP {resp.status_code}."
-                )
-            resp = client.session.get(refreshed, stream=True, timeout=client.timeout)
-            if resp.status_code == 401 and client.refresh_token_once(failed_token):
-                resp.close()
-                refreshed = client.get_download_url(item_id)
-                if refreshed:
-                    resp = client.session.get(
-                        refreshed, stream=True, timeout=client.timeout
-                    )
+    current_url = download_url
+    refreshed_auth = False
 
-        with resp:
-            resp.raise_for_status()
-            written = 0
-            hasher = hashlib.new(hash_spec[0]) if hash_spec else None
-            with part_path.open("wb") as fh:
-                for chunk in resp.iter_content(chunk_size=chunk_size):
-                    if chunk:
-                        if rate_limiter is not None:
-                            rate_limiter.acquire(len(chunk))
-                        fh.write(chunk)
-                        written += len(chunk)
-                        if hasher is not None:
-                            hasher.update(chunk)
+    try:
+        for attempt in range(client.max_retries + 1):
+            try:
+                resp = client.session.get(
+                    current_url, stream=True, timeout=client.timeout
+                )
+                if resp.status_code in (401, 403) and item_id and not refreshed_auth:
+                    failed_token = client.token
+                    status_code = resp.status_code
+                    resp.close()
+                    refreshed = client.get_download_url(item_id)
+                    if not refreshed:
+                        raise RuntimeError(
+                            f"Failed to refresh @content.downloadUrl for item {item_id!r} "
+                            f"after HTTP {status_code}."
+                        )
+                    current_url = refreshed
+                    resp = client.session.get(
+                        current_url, stream=True, timeout=client.timeout
+                    )
+                    if resp.status_code == 401 and client.refresh_token_once(failed_token):
+                        resp.close()
+                        refreshed = client.get_download_url(item_id)
+                        if refreshed:
+                            current_url = refreshed
+                            resp = client.session.get(
+                                current_url, stream=True, timeout=client.timeout
+                            )
+                    refreshed_auth = True
+
+                with resp:
+                    if resp.status_code == 429 or 500 <= resp.status_code < 600:
+                        if attempt >= client.max_retries:
+                            resp.raise_for_status()
+                        delay = _retry_delay(resp, attempt)
+                        time.sleep(delay)
+                        continue
+
+                    resp.raise_for_status()
+                    written = 0
+                    hasher = hashlib.new(hash_spec[0]) if hash_spec else None
+                    with part_path.open("wb") as fh:
+                        for chunk in resp.iter_content(chunk_size=chunk_size):
+                            if chunk:
+                                if rate_limiter is not None:
+                                    rate_limiter.acquire(len(chunk))
+                                fh.write(chunk)
+                                written += len(chunk)
+                                if hasher is not None:
+                                    hasher.update(chunk)
+
+                    _verify_download_size(rel_path, written, resp, expected_size)
+
+                break
+            except requests.HTTPError:
+                raise
+            except (requests.RequestException, _IncompleteDownloadError):
+                if attempt >= client.max_retries:
+                    raise
+                time.sleep(_retry_delay(None, attempt))
+                continue
+        else:
+            raise RuntimeError("Unexpected retry loop exit")  # pragma: no cover
 
         if hash_spec is not None and hasher is not None:
             actual_hex = hasher.hexdigest().lower()
@@ -349,11 +420,7 @@ def _download_one(
                     f"expected {hash_spec[1]}, got {actual_hex}"
                 )
 
-        try:
-            os.replace(part_path, dest_path)
-        except OSError:
-            shutil.move(str(part_path), str(dest_path))
-
+        os.replace(part_path, dest_path)
         return written
     except Exception:
         part_path.unlink(missing_ok=True)
@@ -420,6 +487,7 @@ def _run_sync_entries(
         try:
             dest_path = _safe_dest_path(dest_root, rel_path)
         except ValueError as exc:
+            error_msg = sanitize_text(str(exc), client.token)
             with lock:
                 stats.failed_files += 1
                 stats.failures.append(
@@ -428,7 +496,7 @@ def _run_sync_entries(
                         "rel_path": rel_path,
                         "size": expected_size,
                         "hashes": hashes,
-                        "error": str(exc),
+                        "error": error_msg,
                     }
                 )
             continue
@@ -468,73 +536,71 @@ def _run_sync_entries(
 
     if not dry_run and to_download:
         dest_root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="sharelift_tmp_") as tmp_dir_str:
-            tmp_dir = Path(tmp_dir_str)
-            workers = max(1, concurrency)
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                future_map = {
-                    pool.submit(
-                        _download_one,
-                        client,
-                        entry,
-                        dest_path,
-                        tmp_dir,
-                        chunk_size,
-                        verify_hash,
-                        rate_limiter,
-                    ): entry
-                    for entry, dest_path in to_download
-                }
+        workers = max(1, concurrency)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {
+                pool.submit(
+                    _download_one,
+                    client,
+                    entry,
+                    dest_path,
+                    chunk_size,
+                    verify_hash,
+                    rate_limiter,
+                ): entry
+                for entry, dest_path in to_download
+            }
 
-                for future in as_completed(future_map):
-                    entry = future_map[future]
-                    rel_path = str(entry["rel_path"])
-                    expected_size = int(entry.get("size") or 0)
-                    hashes = (
-                        entry.get("hashes") if isinstance(entry.get("hashes"), dict) else {}
-                    )
-                    try:
-                        written = future.result()
-                        with lock:
-                            stats.transferred_files += 1
-                            stats.transferred_bytes += written
-                            transferred_now = stats.transferred_bytes
-                        if progress_cb is not None:
-                            progress_cb(
-                                _build_progress_event(
-                                    "transferred",
-                                    rel_path,
-                                    written,
-                                    transferred_now,
-                                    target_download_bytes,
-                                    start,
-                                )
+            for future in as_completed(future_map):
+                entry = future_map[future]
+                rel_path = str(entry["rel_path"])
+                expected_size = int(entry.get("size") or 0)
+                hashes = (
+                    entry.get("hashes") if isinstance(entry.get("hashes"), dict) else {}
+                )
+                try:
+                    written = future.result()
+                    with lock:
+                        stats.transferred_files += 1
+                        stats.transferred_bytes += written
+                        transferred_now = stats.transferred_bytes
+                    if progress_cb is not None:
+                        progress_cb(
+                            _build_progress_event(
+                                "transferred",
+                                rel_path,
+                                written,
+                                transferred_now,
+                                target_download_bytes,
+                                start,
                             )
-                    except Exception as exc:
-                        with lock:
-                            stats.failed_files += 1
-                            stats.failures.append(
-                                {
-                                    "id": entry.get("id"),
-                                    "rel_path": rel_path,
-                                    "size": expected_size,
-                                    "hashes": hashes,
-                                    "error": str(exc),
-                                }
+                        )
+                except Exception as exc:
+                    error_msg = sanitize_text(str(exc), client.token)
+                    with lock:
+                        stats.failed_files += 1
+                        stats.failures.append(
+                            {
+                                "id": entry.get("id"),
+                                "rel_path": rel_path,
+                                "size": expected_size,
+                                "hashes": hashes,
+                                "error": error_msg,
+                            }
+                        )
+                        transferred_now = stats.transferred_bytes
+                    if progress_cb is not None:
+                        progress_cb(
+                            _build_progress_event(
+                                "failed",
+                                rel_path,
+                                expected_size,
+                                transferred_now,
+                                target_download_bytes,
+                                start,
+                                error=error_msg,
                             )
-                            transferred_now = stats.transferred_bytes
-                        if progress_cb is not None:
-                            progress_cb(
-                                _build_progress_event(
-                                    "failed",
-                                    rel_path,
-                                    expected_size,
-                                    transferred_now,
-                                    target_download_bytes,
-                                    start,
-                                    error=str(exc),
-                                )
-                            )
+                        )
 
     stats.elapsed_seconds = round(time.monotonic() - start, 3)
 

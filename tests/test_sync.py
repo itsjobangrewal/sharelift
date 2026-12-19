@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,8 +13,10 @@ from typing import Any
 from urllib.parse import urlparse
 
 import pytest
+import requests
 
 from sharelift.client import SharePointV2Client
+from sharelift.curl_parser import sanitize_text
 from sharelift.sync import (
     RateLimiter,
     build_tree,
@@ -265,7 +268,9 @@ def test_dry_run_does_not_download_or_create_files(
 def test_failed_manifest_written_on_download_error(
     sync_server: _SyncMockServer,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("sharelift.sync.time.sleep", lambda _s: None)
     drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
     sync_server.tree_children["root"] = [
         {
@@ -278,7 +283,7 @@ def test_failed_manifest_written_on_download_error(
     sync_server.file_blobs["/dl/broken"] = (500, b"server error")
 
     manifest = tmp_path / "reports" / "failed.json"
-    client = SharePointV2Client(drive_base=drive_base, token="tok_err")
+    client = SharePointV2Client(drive_base=drive_base, token="tok_err", max_retries=2)
     stats = sync_tree(client, str(tmp_path / "dest"), failed_manifest=str(manifest))
 
     assert stats.failed_files == 1
@@ -640,3 +645,388 @@ def test_rate_limiter_and_max_rate_in_sync_tree(
     stats = sync_tree(client, str(dest), chunk_size=256, max_rate=1024)
     assert stats.transferred_files == 1
     assert (dest / "throttled.bin").read_bytes() == payload
+
+
+def test_failed_manifest_and_progress_sanitize_tokens(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_token = "LITERAL_RAW_TOKEN_987654"
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    sync_server.tree_children["root"] = [
+        {
+            "id": "meta-err",
+            "name": "meta.bin",
+            "size": 10,
+            "@content.downloadUrl": None,
+        },
+        {
+            "id": "dl-err",
+            "name": "bearer.bin",
+            "size": 10,
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/bearer-err",
+        },
+    ]
+
+    client = SharePointV2Client(drive_base=drive_base, token=raw_token, max_retries=0)
+
+    real_get = client.session.get
+
+    def _fail_meta(item_id: str) -> str | None:
+        raise requests.HTTPError(
+            f"404 for {drive_base}/items/{item_id}?access_token=QUERY_SECRET"
+            f"&next=access_token%3DENC_SECRET%26ok=1 raw={raw_token}"
+        )
+
+    def _fail_get(url: str, **kwargs: Any) -> Any:
+        if "/dl/" not in url:
+            return real_get(url, **kwargs)
+        raise requests.HTTPError("400 failed Authorization: Bearer BEARER_SECRET")
+
+    monkeypatch.setattr(client, "get_download_url", _fail_meta)
+    monkeypatch.setattr(client.session, "get", _fail_get)
+
+    events: list[dict[str, Any]] = []
+    manifest = tmp_path / "failed.json"
+    stats = sync_tree(
+        client,
+        str(tmp_path / "dest"),
+        concurrency=1,
+        failed_manifest=str(manifest),
+        progress_cb=events.append,
+    )
+
+    assert stats.failed_files == 2
+    manifest_text = manifest.read_text(encoding="utf-8")
+    for text in (manifest_text, json.dumps(stats.failures), json.dumps(events)):
+        assert "QUERY_SECRET" not in text
+        assert "ENC_SECRET" not in text
+        assert "BEARER_SECRET" not in text
+        assert raw_token not in text
+        assert "<redacted>" in text
+
+    assert (
+        sanitize_text("url?access_token=abc&x=1 Authorization: Bearer xyz")
+        == "url?access_token=<redacted>&x=1 Authorization: Bearer <redacted>"
+    )
+
+
+@pytest.mark.parametrize("transient_status", [429, 503])
+def test_download_retries_429_and_503_then_succeeds(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    transient_status: int,
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr("sharelift.sync.time.sleep", sleeps.append)
+
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    payload = b"eventual-success-payload"
+    sync_server.tree_children["root"] = [
+        {
+            "id": "flaky",
+            "name": "flaky.bin",
+            "size": len(payload),
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/flaky",
+        }
+    ]
+    client = SharePointV2Client(drive_base=drive_base, token="tok_retry", max_retries=3)
+
+    calls = 0
+
+    class _FakeResp:
+        def __init__(self, status: int, body: bytes) -> None:
+            self.status_code = status
+            self.headers = {"Content-Length": str(len(body))}
+            self._body = body
+            self.closed = False
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise requests.HTTPError(f"HTTP {self.status_code}")
+
+        def iter_content(self, chunk_size: int = 8192) -> Iterator[bytes]:
+            if self._body:
+                yield self._body
+
+        def close(self) -> None:
+            self.closed = True
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            self.close()
+
+    real_get = client.session.get
+
+    def _fake_get(url: str, **kwargs: Any) -> Any:
+        if "/dl/" not in url:
+            return real_get(url, **kwargs)
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _FakeResp(transient_status, b"busy")
+        return _FakeResp(200, payload)
+
+    monkeypatch.setattr(client.session, "get", _fake_get)
+
+    dest = tmp_path / "retry_dest"
+    stats = sync_tree(client, str(dest))
+    assert stats.transferred_files == 1
+    assert stats.failed_files == 0
+    assert (dest / "flaky.bin").read_bytes() == payload
+    assert calls == 2
+    assert len(sleeps) == 1
+
+
+def test_download_retries_connect_and_mid_stream_errors(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("sharelift.sync.time.sleep", lambda _s: None)
+
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    payload = b"complete-stream-data"
+    sync_server.tree_children["root"] = [
+        {
+            "id": "stream-flaky",
+            "name": "stream.bin",
+            "size": len(payload),
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/stream",
+        }
+    ]
+    client = SharePointV2Client(drive_base=drive_base, token="tok_stream", max_retries=3)
+
+    attempt = 0
+
+    class _StreamResp:
+        def __init__(self, fail_mid_stream: bool) -> None:
+            self.status_code = 200
+            self.headers = {"Content-Length": str(len(payload))}
+            self._fail = fail_mid_stream
+
+        def raise_for_status(self) -> None:
+            return
+
+        def iter_content(self, chunk_size: int = 8192) -> Iterator[bytes]:
+            if self._fail:
+                yield b"partial-"
+                raise requests.exceptions.ChunkedEncodingError("connection dropped")
+            yield payload
+
+        def close(self) -> None:
+            return
+
+        def __enter__(self) -> _StreamResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            self.close()
+
+    real_get = client.session.get
+
+    def _fake_get(url: str, **kwargs: Any) -> Any:
+        if "/dl/" not in url:
+            return real_get(url, **kwargs)
+        nonlocal attempt
+        attempt += 1
+        if attempt == 1:
+            raise requests.ConnectionError("dns blip")
+        if attempt == 2:
+            return _StreamResp(fail_mid_stream=True)
+        return _StreamResp(fail_mid_stream=False)
+
+    monkeypatch.setattr(client.session, "get", _fake_get)
+
+    dest = tmp_path / "stream_dest"
+    stats = sync_tree(client, str(dest))
+    assert stats.transferred_files == 1
+    assert stats.failed_files == 0
+    assert (dest / "stream.bin").read_bytes() == payload
+    assert attempt == 3
+    assert list(dest.rglob("*.part")) == []
+
+
+def test_download_does_not_retry_non_retryable_404(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("sharelift.sync.time.sleep", lambda _s: None)
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    sync_server.tree_children["root"] = [
+        {
+            "id": "missing",
+            "name": "missing.bin",
+            "size": 10,
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/missing",
+        }
+    ]
+    sync_server.file_blobs["/dl/missing"] = (404, b"not found")
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_404", max_retries=3)
+    stats = sync_tree(client, str(tmp_path / "dest"))
+    assert stats.failed_files == 1
+    assert sync_server.download_hits.count("/dl/missing") == 1
+
+
+def test_part_file_created_beside_destination_not_in_tmp(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    payload = b"same-dir-part-bytes"
+    sync_server.tree_children["root"] = [
+        {"id": "sub", "name": "nested", "folder": {"childCount": 1}},
+    ]
+    sync_server.tree_children["sub"] = [
+        {
+            "id": "p1",
+            "name": "file.bin",
+            "size": len(payload),
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/p1",
+        }
+    ]
+    sync_server.file_blobs["/dl/p1"] = (200, payload)
+
+    mkstemp_dirs: list[str | None] = []
+    real_mkstemp = tempfile.mkstemp
+
+    def _spy_mkstemp(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        mkstemp_dirs.append(kwargs.get("dir"))
+        return real_mkstemp(*args, **kwargs)
+
+    def _forbid_tmpdir(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("TemporaryDirectory should not be used")
+
+    monkeypatch.setattr("sharelift.sync.tempfile.mkstemp", _spy_mkstemp)
+    monkeypatch.setattr("sharelift.sync.tempfile.TemporaryDirectory", _forbid_tmpdir)
+
+    dest = tmp_path / "out"
+    client = SharePointV2Client(drive_base=drive_base, token="tok_part")
+    stats = sync_tree(client, str(dest))
+
+    assert stats.transferred_files == 1
+    assert mkstemp_dirs == [str((dest / "nested").resolve())]
+    assert list(dest.rglob("*.part")) == []
+
+
+def test_dest_path_is_directory_fails_without_moving_inside(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+) -> None:
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    payload = b"should-not-land-inside-dir"
+    sync_server.tree_children["root"] = [
+        {
+            "id": "dir-collision",
+            "name": "collision",
+            "size": len(payload),
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/col",
+        }
+    ]
+    sync_server.file_blobs["/dl/col"] = (200, payload)
+
+    dest = tmp_path / "out"
+    collision_dir = dest / "collision"
+    collision_dir.mkdir(parents=True)
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_dir")
+    stats = sync_tree(client, str(dest))
+
+    assert stats.failed_files == 1
+    assert stats.transferred_files == 0
+    assert "directory" in stats.failures[0]["error"].lower()
+    assert list(collision_dir.iterdir()) == []
+
+
+def test_truncated_download_fails_retries_and_preserves_destination(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("sharelift.sync.time.sleep", lambda _s: None)
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    sync_server.tree_children["root"] = [
+        {
+            "id": "trunc",
+            "name": "file.bin",
+            "size": 20,
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/trunc",
+        }
+    ]
+
+    dest = tmp_path / "out"
+    dest.mkdir()
+    existing = dest / "file.bin"
+    existing.write_bytes(b"old")  # size 3 != 20, so sync attempts download
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_trunc", max_retries=2)
+    attempts = 0
+
+    class _TruncResp:
+        def __init__(self) -> None:
+            self.status_code = 200
+            self.headers = {"Content-Length": "20"}
+
+        def raise_for_status(self) -> None:
+            return
+
+        def iter_content(self, chunk_size: int = 8192) -> Iterator[bytes]:
+            yield b"12345"
+
+        def close(self) -> None:
+            return
+
+        def __enter__(self) -> _TruncResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            self.close()
+
+    real_get = client.session.get
+
+    def _fake_get(url: str, **kwargs: Any) -> Any:
+        if "/dl/" not in url:
+            return real_get(url, **kwargs)
+        nonlocal attempts
+        attempts += 1
+        return _TruncResp()
+
+    monkeypatch.setattr(client.session, "get", _fake_get)
+
+    stats = sync_tree(client, str(dest))
+    assert stats.failed_files == 1
+    assert stats.transferred_files == 0
+    assert attempts == 3
+    assert existing.read_bytes() == b"old"
+    assert list(dest.rglob("*.part")) == []
+
+
+def test_zero_byte_file_download_succeeds(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+) -> None:
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    sync_server.tree_children["root"] = [
+        {
+            "id": "empty",
+            "name": "empty.txt",
+            "size": 0,
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/empty",
+        }
+    ]
+    sync_server.file_blobs["/dl/empty"] = (200, b"")
+
+    dest = tmp_path / "zero_out"
+    client = SharePointV2Client(drive_base=drive_base, token="tok_zero")
+    stats = sync_tree(client, str(dest))
+
+    assert stats.transferred_files == 1
+    assert stats.failed_files == 0
+    assert (dest / "empty.txt").read_bytes() == b""
