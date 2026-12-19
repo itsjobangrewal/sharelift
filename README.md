@@ -40,7 +40,7 @@ Or for local development:
 pip install -e ".[dev]"
 ```
 
-*(Moving files directly to Google Drive? See the [Google Colab Migration Guide](docs/colab-guide.md).)*
+*(Moving files directly to Google Drive? See the [Google Colab Migration Guide](docs/colab-guide.md). New to `sharelift`? Follow the [end-to-end example](docs/example.md) for a complete parse → inspect → dry-run → sync walkthrough with sample output.)*
 
 ---
 
