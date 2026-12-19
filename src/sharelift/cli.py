@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -12,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from sharelift.client import SharePointV2Client
-from sharelift.curl_parser import CurlTarget, parse_curl_or_url, redact_token
+from sharelift.curl_parser import CurlTarget, parse_curl_or_url, redact_token, sanitize_text
 from sharelift.sync import (
     SyncStats,
     build_tree,
@@ -22,15 +21,7 @@ from sharelift.sync import (
     sync_tree,
 )
 
-_ACCESS_TOKEN_QUERY_RE = re.compile(r"(access_token=)([^&\s'\"]+)", re.IGNORECASE)
-
-
-def _sanitize_text(text: str, token: str | None = None) -> str:
-    """Ensure raw access tokens are never leaked in CLI output or error messages."""
-    sanitized = _ACCESS_TOKEN_QUERY_RE.sub(r"\1<redacted>", text)
-    if token:
-        sanitized = sanitized.replace(token, redact_token(token))
-    return sanitized
+_sanitize_text = sanitize_text
 
 
 def _format_expiry(expires_at: int | None) -> tuple[bool | None, str]:

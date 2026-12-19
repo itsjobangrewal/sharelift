@@ -20,12 +20,31 @@ _BEARER_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 
+_ACCESS_TOKEN_QUERY_RE = re.compile(
+    r"(access_token(?:=|%3d))((?:(?!%26)[^&\s'\"])+)",
+    re.IGNORECASE,
+)
+
+_AUTH_BEARER_VALUE_RE = re.compile(
+    r"(authorization\s*:\s*bearer\s+)([^\s'\",;]+)",
+    re.IGNORECASE,
+)
+
 
 def redact_token(token: str) -> str:
     """Return a redacted representation of a bearer/access token."""
     if not token or len(token) <= 10:
         return "<redacted>"
     return f"{token[:4]}...{token[-4:]}"
+
+
+def sanitize_text(text: str, token: str | None = None) -> str:
+    """Ensure raw access tokens are never leaked in logs, manifests, or CLI output."""
+    sanitized = _ACCESS_TOKEN_QUERY_RE.sub(r"\1<redacted>", text)
+    sanitized = _AUTH_BEARER_VALUE_RE.sub(r"\1<redacted>", sanitized)
+    if token:
+        sanitized = sanitized.replace(token, redact_token(token))
+    return sanitized
 
 
 @dataclass(slots=True)

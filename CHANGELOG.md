@@ -2,6 +2,14 @@
 
 All notable changes to **sharelift** are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Sanitize `access_token=` / `access_token%3D` query parameters, `Authorization: Bearer` values, and literal tokens from `SyncStats.failures`, `failed.json`, and progress events via a shared `sanitize_text` helper in `curl_parser.py` (also reused by `cli.py`).
+- Retry downloads in `_download_one` on HTTP `429`, `5xx`, and transient `requests.RequestException` errors (connect and mid-stream) bounded by `client.max_retries` using `_retry_delay`, while preserving `401`/`403` URL/token refresh and not retrying non-retryable `4xx`.
+- Create `.part` temp files alongside each destination file (`dest_path.parent`) for atomic same-filesystem `os.replace`, remove the shared `/tmp` `TemporaryDirectory`, and fail entries cleanly when `dest_path` is an existing directory.
+- Verify downloaded byte counts against `Content-Length` (when `Content-Encoding` is absent or `identity`) and known entry size (`> 0`), retrying and refusing to replace the destination on truncated responses.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added
