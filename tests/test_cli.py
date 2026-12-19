@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import threading
 from collections.abc import Iterator
@@ -14,7 +15,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-from sharelift.cli import main
+from sharelift.cli import _interactive_token_refresher, _resolve_target, build_parser, main
 
 
 def _make_jwt(exp: int) -> str:
@@ -435,3 +436,34 @@ def test_cli_size_onenote_max_rate_and_proxy_flags(
     assert (dest / "target.bin").read_bytes() == data
     assert not (dest / "small.txt").exists()
     assert not (dest / "Notes.one").exists()
+
+
+def test_resolve_target_env_token_and_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    parser = build_parser()
+    drive_url = "https://contoso.sharepoint.com/_api/v2.0/drives/drv-env"
+
+    monkeypatch.setenv("SHARELIFT_TOKEN", "tok_from_env")
+    args_env = parser.parse_args(["inspect", "--drive-url", drive_url])
+    assert _resolve_target(args_env) == (drive_url, "tok_from_env", "root")
+
+    args_override = parser.parse_args(
+        ["inspect", "--drive-url", drive_url, "--token", "tok_explicit"]
+    )
+    assert _resolve_target(args_override) == (drive_url, "tok_explicit", "root")
+
+    monkeypatch.delenv("SHARELIFT_TOKEN", raising=False)
+    args_missing = parser.parse_args(["inspect", "--drive-url", drive_url])
+    with pytest.raises(ValueError, match="SHARELIFT_TOKEN"):
+        _resolve_target(args_missing)
+
+
+def test_interactive_token_refresher_requires_tty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _NonTtyStdin(io.StringIO):
+        def isatty(self) -> bool:
+            return False
+
+    monkeypatch.setattr("sharelift.cli.sys.stdin", _NonTtyStdin("not-a-tty\n"))
+    with pytest.raises(ValueError, match="interactive terminal"):
+        _interactive_token_refresher()

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
+import os
 import sys
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -64,12 +67,13 @@ def _resolve_target(args: argparse.Namespace) -> tuple[str, str, str]:
         raise ValueError("Use either --curl/--curl-file or --drive-url/--token, not both.")
 
     if has_direct:
-        if not args.drive_url or not args.token:
+        token = args.token if args.token is not None else os.environ.get("SHARELIFT_TOKEN")
+        if not args.drive_url or not token:
             raise ValueError(
-                "Both --drive-url and --token are required when specifying a drive directly."
+                "Both --drive-url and --token (or SHARELIFT_TOKEN env var) "
+                "are required when specifying a drive directly."
             )
         drive_base = args.drive_url.rstrip("/")
-        token = args.token
         root_id = args.root_id or "root"
         return drive_base, token, root_id
 
@@ -86,7 +90,9 @@ def _resolve_target(args: argparse.Namespace) -> tuple[str, str, str]:
             root_id = args.root_id or target.item_id
             return target.drive_base, target.token, root_id
 
-    raise ValueError("Provide --curl, --curl-file, or --drive-url with --token.")
+    raise ValueError(
+        "Provide --curl, --curl-file, or --drive-url with --token (or SHARELIFT_TOKEN env var)."
+    )
 
 
 def _add_auth_args(parser: argparse.ArgumentParser) -> None:
@@ -98,7 +104,10 @@ def _add_auth_args(parser: argparse.ArgumentParser) -> None:
         help="Path to a file containing the cURL command or URL.",
     )
     parser.add_argument("--drive-url", help="SharePoint _api/v2.0/drives/<driveId> base URL.")
-    parser.add_argument("--token", help="SharePoint access_token (used with --drive-url).")
+    parser.add_argument(
+        "--token",
+        help="SharePoint access_token (used with --drive-url; falls back to SHARELIFT_TOKEN).",
+    )
     parser.add_argument(
         "--root-id",
         default=None,
@@ -176,14 +185,18 @@ def _add_proxy_arg(parser: argparse.ArgumentParser) -> None:
 
 
 def _interactive_token_refresher() -> str:
-    """Prompt on stderr/stdin for a fresh cURL, URL, or raw access token."""
+    """Prompt on stderr/terminal for a fresh cURL, URL, or raw access token."""
+    if not sys.stdin.isatty():
+        raise ValueError(
+            "--interactive-refresh requires an interactive terminal (TTY) on stdin."
+        )
     print(
         "\n[sharelift] Access token expired (401). Paste a fresh cURL, URL, or token: ",
         end="",
         file=sys.stderr,
         flush=True,
     )
-    raw = input().strip()
+    raw = getpass.getpass("").strip()
     if not raw:
         raise ValueError("No token or cURL provided during interactive refresh.")
     if "_api/v2.0" in raw.lower() or raw.lower().startswith(("curl ", "http://", "https://")):
@@ -198,7 +211,7 @@ def _parse_optional_size(spec: str | None) -> int | None:
     return parse_size(spec)
 
 
-def _make_progress_cb(token: str, quiet: bool):
+def _make_progress_cb(token: str | Callable[[], str], quiet: bool):
     """Build a progress callback that prints live GB, MB/s, and ETA unless quiet."""
     if quiet:
         return None
@@ -217,7 +230,8 @@ def _make_progress_cb(token: str, quiet: bool):
                 eta = float(event.get("eta_seconds", 0.0))
                 line = f"{line} | {tx_gb:.3f}/{tot_gb:.3f} GB | {mb_s:.2f} MB/s | ETA {eta:.1f}s"
             if "error" in event:
-                line = f"{line}: {_sanitize_text(str(event['error']), token)}"
+                current_token = token() if callable(token) else token
+                line = f"{line}: {_sanitize_text(str(event['error']), current_token)}"
             print(line)
         elif cb_kwargs:
             status = cb_kwargs.get("status", "")
@@ -355,7 +369,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         proxy=args.proxy,
         token_refresher=refresher,
     )
-    progress_cb = _make_progress_cb(token, args.quiet)
+    progress_cb = _make_progress_cb(client.get_token, args.quiet)
 
     try:
         stats: SyncStats = sync_tree(
@@ -375,7 +389,7 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             max_rate=max_rate,
         )
     except Exception as exc:
-        raise RuntimeError(_sanitize_text(str(exc), client.token)) from exc
+        raise RuntimeError(_sanitize_text(str(exc), client.get_token())) from exc
 
     mode = "Dry run complete" if args.dry_run else "Sync complete"
     _print_sync_summary(mode, stats)
@@ -392,7 +406,7 @@ def _cmd_retry(args: argparse.Namespace) -> int:
         proxy=args.proxy,
         token_refresher=refresher,
     )
-    progress_cb = _make_progress_cb(token, args.quiet)
+    progress_cb = _make_progress_cb(client.get_token, args.quiet)
 
     try:
         stats: SyncStats = retry_failed(
@@ -406,7 +420,7 @@ def _cmd_retry(args: argparse.Namespace) -> int:
             progress_cb=progress_cb,
         )
     except Exception as exc:
-        raise RuntimeError(_sanitize_text(str(exc), client.token)) from exc
+        raise RuntimeError(_sanitize_text(str(exc), client.get_token())) from exc
 
     _print_sync_summary("Retry complete", stats)
     return 1 if stats.failed_files > 0 else 0

@@ -19,6 +19,8 @@ from sharelift.client import SharePointV2Client
 from sharelift.curl_parser import sanitize_text
 from sharelift.sync import (
     RateLimiter,
+    _matches_entry,
+    _safe_dest_path,
     build_tree,
     inspect_tree,
     parse_size,
@@ -1030,3 +1032,180 @@ def test_zero_byte_file_download_succeeds(
     assert stats.transferred_files == 1
     assert stats.failed_files == 0
     assert (dest / "empty.txt").read_bytes() == b""
+
+
+def test_download_one_second_refresh_none_raises_runtime_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = SharePointV2Client(
+        drive_base="https://example.sharepoint.com/_api/v2.0/drives/drv1",
+        token="tok_old",
+        max_retries=0,
+        token_refresher=lambda: "tok_fresh",
+    )
+
+    class _Resp401:
+        status_code = 401
+        headers: dict[str, str] = {}
+
+        def close(self) -> None:
+            return
+
+        def __enter__(self) -> _Resp401:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            self.close()
+
+    refresh_urls = iter(["https://cdn.example/dl-retry", None])
+    monkeypatch.setattr(client, "get_download_url", lambda _item_id: next(refresh_urls))
+    monkeypatch.setattr(client.session, "get", lambda *_a, **_kw: _Resp401())
+
+    from sharelift.sync import _download_one
+
+    with pytest.raises(RuntimeError, match="Failed to refresh @content.downloadUrl"):
+        _download_one(
+            client,
+            {
+                "id": "item-1",
+                "rel_path": "doc.pdf",
+                "size": 10,
+                "download_url": "https://cdn.example/dl-initial",
+            },
+            tmp_path / "doc.pdf",
+            chunk_size=8192,
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "",
+        "/",
+        "/etc/passwd",
+        "\\windows\\system32",
+        "a\\b.txt",
+        "..",
+        "../outside.txt",
+        "a/../b.txt",
+        "C:foo.txt",
+        "C:/foo/bar.txt",
+        "c:relative/file.txt",
+    ],
+)
+def test_safe_dest_path_rejects_unsafe_inputs(tmp_path: Path, bad_path: str) -> None:
+    with pytest.raises(ValueError):
+        _safe_dest_path(tmp_path, bad_path)
+
+
+def test_safe_dest_path_allows_normal_nested_paths(tmp_path: Path) -> None:
+    resolved = _safe_dest_path(tmp_path, "a/b.dir/my file..v2.txt")
+    assert resolved == (tmp_path / "a" / "b.dir" / "my file..v2.txt").resolve()
+
+
+def test_matches_entry_is_case_sensitive() -> None:
+    entry = {"rel_path": "docs/a.pdf", "size": 100, "is_onenote": False}
+    assert _matches_entry(entry, ["*.pdf"], None, None, None, False) is True
+    assert _matches_entry(entry, ["*.PDF"], None, None, None, False) is False
+    assert _matches_entry(entry, None, ["*.PDF"], None, None, False) is True
+    assert _matches_entry(entry, None, ["*.pdf"], None, None, False) is False
+
+
+def test_stale_failed_manifest_cleared_on_success_and_kept_on_dry_run(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+) -> None:
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    payload = b"clean-success"
+    sync_server.tree_children["root"] = [
+        {
+            "id": "ok1",
+            "name": "ok.txt",
+            "size": len(payload),
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/ok1",
+        }
+    ]
+    sync_server.file_blobs["/dl/ok1"] = (200, payload)
+
+    manifest = tmp_path / "reports" / "failed.json"
+    manifest.parent.mkdir(parents=True)
+    stale_content = json.dumps([{"id": "old", "rel_path": "old.txt", "error": "stale"}])
+    manifest.write_text(stale_content, encoding="utf-8")
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_manifest")
+    dest = tmp_path / "out"
+
+    # dry_run leaves existing manifest untouched
+    sync_tree(client, str(dest), dry_run=True, failed_manifest=str(manifest))
+    assert manifest.read_text(encoding="utf-8") == stale_content
+
+    # successful non-dry-run clears stale manifest to []
+    stats = sync_tree(client, str(dest), failed_manifest=str(manifest))
+    assert stats.failed_files == 0
+    assert json.loads(manifest.read_text(encoding="utf-8")) == []
+
+
+def test_max_rate_zero_raises_value_error(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+) -> None:
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    sync_server.tree_children["root"] = []
+    client = SharePointV2Client(drive_base=drive_base, token="tok_rate0")
+    with pytest.raises(ValueError, match="max_rate"):
+        sync_tree(client, str(tmp_path / "out"), max_rate=0)
+
+
+def test_max_rate_scales_effective_chunk_size(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("sharelift.sync.time.sleep", lambda _s: None)
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    payload = b"X" * 1024
+    sync_server.tree_children["root"] = [
+        {
+            "id": "cs1",
+            "name": "scaled.bin",
+            "size": len(payload),
+            "@content.downloadUrl": f"{sync_server.base_url}/dl/cs1",
+        }
+    ]
+    client = SharePointV2Client(drive_base=drive_base, token="tok_chunk")
+    seen_chunk_sizes: list[int] = []
+
+    class _ChunkSpyResp:
+        status_code = 200
+        headers = {"Content-Length": str(len(payload))}
+
+        def raise_for_status(self) -> None:
+            return
+
+        def iter_content(self, chunk_size: int = 1) -> Iterator[bytes]:
+            seen_chunk_sizes.append(chunk_size)
+            yield payload
+
+        def close(self) -> None:
+            return
+
+        def __enter__(self) -> _ChunkSpyResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            self.close()
+
+    real_get = client.session.get
+
+    def _spy_get(url: str, **kwargs: Any) -> Any:
+        if "/dl/" not in url:
+            return real_get(url, **kwargs)
+        return _ChunkSpyResp()
+
+    monkeypatch.setattr(client.session, "get", _spy_get)
+
+    # max_rate=100_000 -> max(8192, 100_000 // 10) = 10_000 < default 4MB chunk_size
+    stats = sync_tree(client, str(tmp_path / "out"), max_rate=100_000)
+    assert stats.transferred_files == 1
+    assert seen_chunk_sizes == [10_000]

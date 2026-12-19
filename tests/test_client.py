@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -12,7 +14,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 import requests
 
-from sharelift.client import SharePointV2Client
+from sharelift.client import SharePointV2Client, _retry_delay
 
 
 class _MockSharePointServer:
@@ -248,7 +250,7 @@ def test_retries_on_429_retry_after_and_5xx(
 
     assert url == "https://cdn.example/ok"
     assert len(sleep_calls) == 2
-    assert sleep_calls[0] == 2.0
+    assert 2.0 <= sleep_calls[0] <= 2.2
     assert sleep_calls[1] >= 1.0
 
 
@@ -349,3 +351,153 @@ def test_client_proxy_and_401_token_refresher(mock_server: _MockSharePointServer
     assert client.token == "tok_refreshed_new"
     assert mock_server.requests_log[0][1]["access_token"] == ["tok_old"]
     assert mock_server.requests_log[1][1]["access_token"] == ["tok_refreshed_new"]
+
+
+def test_get_token_reflects_update_token() -> None:
+    client = SharePointV2Client(
+        drive_base="https://example.sharepoint.com/_api/v2.0/drives/drv1",
+        token="tok_initial",
+    )
+    assert client.get_token() == "tok_initial"
+    client.update_token("  tok_updated  ")
+    assert client.get_token() == "tok_updated"
+    assert client.token == "tok_updated"
+
+
+def test_list_children_replaces_stale_token_in_next_link(
+    mock_server: _MockSharePointServer,
+) -> None:
+    drive_base = f"{mock_server.base_url}/_api/v2.0/drives/drv1"
+    next_link = f"{drive_base}/root/children?skiptoken=page2&access_token=tok_stale"
+
+    mock_server.add_route(
+        "/_api/v2.0/drives/drv1/root/children",
+        [
+            (
+                200,
+                {},
+                {
+                    "value": [{"id": "f1", "name": "a.txt", "size": 10}],
+                    "@odata.nextLink": next_link,
+                },
+            ),
+            (
+                200,
+                {},
+                {
+                    "value": [{"id": "f2", "name": "b.txt", "size": 20}],
+                },
+            ),
+        ],
+    )
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_current")
+    items = client.list_children("root", top=1)
+
+    assert [item["id"] for item in items] == ["f1", "f2"]
+    assert mock_server.requests_log[0][1]["access_token"] == ["tok_current"]
+    assert mock_server.requests_log[1][1]["access_token"] == ["tok_current"]
+
+
+def test_walk_tree_skip_onenote_folder_package(mock_server: _MockSharePointServer) -> None:
+    drive_base = f"{mock_server.base_url}/_api/v2.0/drives/drv1"
+    mock_server.add_route(
+        "/_api/v2.0/drives/drv1/root/children",
+        [
+            (
+                200,
+                {},
+                {
+                    "value": [
+                        {
+                            "id": "nb-dir",
+                            "name": "NotebookDir",
+                            "folder": {"childCount": 1},
+                            "package": {"type": "oneNote"},
+                        },
+                        {
+                            "id": "normal-dir",
+                            "name": "Docs",
+                            "folder": {"childCount": 1},
+                        },
+                    ]
+                },
+            )
+        ],
+    )
+    mock_server.add_route(
+        "/_api/v2.0/drives/drv1/items/nb-dir/children",
+        [(200, {}, {"value": [{"id": "nb-child", "name": "page.one", "size": 50}]})],
+    )
+    mock_server.add_route(
+        "/_api/v2.0/drives/drv1/items/normal-dir/children",
+        [(200, {}, {"value": [{"id": "doc1", "name": "readme.txt", "size": 100}]})],
+    )
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_on")
+
+    files_skip, folders_skip, _ = client.walk_tree("root", skip_onenote=True)
+    assert [f["id"] for f in files_skip] == ["doc1"]
+    assert folders_skip == 1
+    requested_paths = [p for p, _ in mock_server.requests_log]
+    assert "/_api/v2.0/drives/drv1/items/nb-dir/children" not in requested_paths
+
+    files_all, folders_all, _ = client.walk_tree("root", skip_onenote=False)
+    assert {f["id"] for f in files_all} == {"doc1", "nb-child"}
+    assert folders_all == 2
+
+
+def test_walk_tree_guards_against_folder_cycles(mock_server: _MockSharePointServer) -> None:
+    drive_base = f"{mock_server.base_url}/_api/v2.0/drives/drv1"
+    mock_server.add_route(
+        "/_api/v2.0/drives/drv1/root/children",
+        [
+            (
+                200,
+                {},
+                {
+                    "value": [
+                        {"id": "dir-a", "name": "a", "folder": {"childCount": 1}},
+                        {"id": "f-root", "name": "root.txt", "size": 10},
+                    ]
+                },
+            )
+        ],
+    )
+    mock_server.add_route(
+        "/_api/v2.0/drives/drv1/items/dir-a/children",
+        [
+            (
+                200,
+                {},
+                {
+                    "value": [
+                        {"id": "dir-a", "name": "self_loop", "folder": {"childCount": 1}},
+                        {"id": "root", "name": "root_loop", "folder": {"childCount": 1}},
+                        {"id": "f-a", "name": "a.txt", "size": 20},
+                    ]
+                },
+            )
+        ],
+    )
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_cycle")
+    files, _folders, total_bytes = client.walk_tree("root")
+    assert {f["id"] for f in files} == {"f-root", "f-a"}
+    assert total_bytes == 30
+    paths = [p for p, _ in mock_server.requests_log]
+    assert paths.count("/_api/v2.0/drives/drv1/root/children") == 1
+    assert paths.count("/_api/v2.0/drives/drv1/items/dir-a/children") == 1
+
+
+def test_retry_delay_http_date_and_cap() -> None:
+    future_dt = datetime.now(timezone.utc) + timedelta(seconds=30)
+    date_resp = requests.Response()
+    date_resp.headers["Retry-After"] = format_datetime(future_dt, usegmt=True)
+    delay = _retry_delay(date_resp, attempt=0)
+    assert 27.0 <= delay <= 35.0
+
+    huge_resp = requests.Response()
+    huge_resp.headers["Retry-After"] = "9999"
+    capped = _retry_delay(huge_resp, attempt=0)
+    assert 120.0 <= capped <= 121.0
