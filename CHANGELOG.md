@@ -2,6 +2,11 @@
 
 All notable changes to **sharelift** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- End-to-end example (`docs/example.md`) covering cURL verification, inspection, dry-run preview, sync, failure retry, and cleanup with sanitized sample output.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added
