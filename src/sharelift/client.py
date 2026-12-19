@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import random
 import threading
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import requests
 from requests.adapters import HTTPAdapter
+
+_RETRY_AFTER_MAX_DELAY = 120.0
 
 
 def _ensure_access_token(url: str, token: str, replace: bool = False) -> str:
@@ -34,15 +39,28 @@ def _extract_access_token(url: str) -> str | None:
 def _retry_delay(
     response: requests.Response | None, attempt: int, base_delay: float = 1.0
 ) -> float:
-    """Compute retry delay from Retry-After header or exponential backoff."""
+    """Compute retry delay from Retry-After header or exponential backoff with jitter."""
+    delay: float | None = None
     if response is not None:
         retry_after = response.headers.get("Retry-After")
         if retry_after:
+            raw = retry_after.strip()
             try:
-                return max(0.0, float(retry_after))
+                delay = max(0.0, float(raw))
             except ValueError:
-                pass
-    return min(60.0, base_delay * (2**attempt))
+                try:
+                    target = parsedate_to_datetime(raw)
+                    if target.tzinfo is None:
+                        target = target.replace(tzinfo=timezone.utc)
+                    delay = max(0.0, (target - datetime.now(timezone.utc)).total_seconds())
+                except (TypeError, ValueError, OverflowError):
+                    delay = None
+            if delay is not None:
+                delay = min(_RETRY_AFTER_MAX_DELAY, delay)
+    if delay is None:
+        delay = min(60.0, base_delay * (2**attempt))
+    jitter = random.uniform(0.0, min(1.0, delay * 0.1))
+    return delay + jitter
 
 
 class SharePointV2Client:
@@ -71,6 +89,11 @@ class SharePointV2Client:
         adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
+
+    def get_token(self) -> str:
+        """Thread-safely return the active access token."""
+        with self._token_lock:
+            return self.token
 
     def update_token(self, new_token: str) -> None:
         """Thread-safely replace the active access token."""
@@ -114,12 +137,11 @@ class SharePointV2Client:
                 used_token = (
                     str(current_params.get("access_token") or "")
                     if current_params is not None
-                    else (_extract_access_token(current_url) or self.token)
+                    else (_extract_access_token(current_url) or self.get_token())
                 )
                 if self.refresh_token_once(used_token):
                     refreshed_auth = True
-                    with self._token_lock:
-                        fresh = self.token
+                    fresh = self.get_token()
                     if current_params is not None:
                         current_params["access_token"] = fresh
                     else:
@@ -146,8 +168,7 @@ class SharePointV2Client:
         else:
             url = f"{self.drive_base}/items/{item_id}/children"
 
-        with self._token_lock:
-            token_now = self.token
+        token_now = self.get_token()
         params: dict[str, Any] | None = {"access_token": token_now, "$top": top}
         items: list[dict[str, Any]] = []
 
@@ -158,30 +179,34 @@ class SharePointV2Client:
             if isinstance(value, list):
                 items.extend(value)
             next_link = data.get("@odata.nextLink")
-            with self._token_lock:
-                token_now = self.token
-            url = _ensure_access_token(next_link, token_now) if next_link else ""
+            token_now = self.get_token()
+            url = _ensure_access_token(next_link, token_now, replace=True) if next_link else ""
 
         return items
 
     def get_download_url(self, item_id: str) -> str | None:
         """Fetch fresh @content.downloadUrl for an item."""
         url = f"{self.drive_base}/items/{item_id}"
-        with self._token_lock:
-            token_now = self.token
+        token_now = self.get_token()
         data = self._get_json(url, params={"access_token": token_now})
         download_url = data.get("@content.downloadUrl")
         return str(download_url) if download_url else None
 
-    def walk_tree(self, root_item_id: str = "root") -> tuple[list[dict[str, Any]], int, int]:
+    def walk_tree(
+        self, root_item_id: str = "root", skip_onenote: bool = False
+    ) -> tuple[list[dict[str, Any]], int, int]:
         """Iterative DFS returning (file_entries, folder_count, total_bytes)."""
         file_entries: list[dict[str, Any]] = []
         folder_count = 0
         total_bytes = 0
 
+        visited_ids: set[str] = set()
         stack: list[tuple[str, str]] = [(root_item_id, "")]
         while stack:
             current_id, prefix = stack.pop()
+            if current_id in visited_ids:
+                continue
+            visited_ids.add(current_id)
             children = self.list_children(current_id)
 
             subfolders: list[tuple[str, str]] = []
@@ -190,10 +215,16 @@ class SharePointV2Client:
                 rel_path = f"{prefix}/{name}" if prefix else name
 
                 if "folder" in item:
+                    pkg_meta = item.get("package")
+                    pkg_type = pkg_meta.get("type") if isinstance(pkg_meta, dict) else None
+                    if skip_onenote and pkg_type == "oneNote":
+                        continue
                     folder_count += 1
                     item_id = item.get("id")
                     if item_id:
-                        subfolders.append((str(item_id), rel_path))
+                        item_id_str = str(item_id)
+                        if item_id_str not in visited_ids:
+                            subfolders.append((item_id_str, rel_path))
                 else:
                     size = int(item.get("size") or 0)
                     total_bytes += size

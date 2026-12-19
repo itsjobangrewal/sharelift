@@ -91,8 +91,15 @@ class SyncStats:
     failures: list[dict[str, Any]] = field(default_factory=list)
 
 
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
 def _safe_dest_path(dest_root: Path, rel_path: str) -> Path:
     """Resolve rel_path under dest_root while preventing path traversal."""
+    if not rel_path or rel_path.startswith(("/", "\\")) or "\\" in rel_path:
+        raise ValueError(f"Unsafe relative path: {rel_path!r}")
+    if _WIN_DRIVE_RE.match(rel_path):
+        raise ValueError(f"Unsafe relative path: {rel_path!r}")
     posix = PurePosixPath(rel_path)
     parts = [p for p in posix.parts if p not in ("", ".", "/")]
     if not parts or any(p == ".." for p in parts):
@@ -122,10 +129,10 @@ def _matches_entry(
     if max_size is not None and size > max_size:
         return False
     rel_path = str(entry["rel_path"])
-    if exclude and any(fnmatch.fnmatch(rel_path, pat) for pat in exclude):
+    if exclude and any(fnmatch.fnmatchcase(rel_path, pat) for pat in exclude):
         return False
     if include:
-        return any(fnmatch.fnmatch(rel_path, pat) for pat in include)
+        return any(fnmatch.fnmatchcase(rel_path, pat) for pat in include)
     return True
 
 
@@ -205,7 +212,10 @@ def inspect_tree(
     skip_onenote: bool = False,
 ) -> dict[str, Any]:
     """Walk the remote SharePoint tree and return summary counts and size."""
-    files, folder_count, _total_bytes = client.walk_tree(root_item_id=root_item_id)
+    files, folder_count, _total_bytes = client.walk_tree(
+        root_item_id=root_item_id,
+        skip_onenote=skip_onenote,
+    )
     filtered = _filter_entries(
         files,
         include=include,
@@ -236,7 +246,10 @@ def build_tree(
     top: int = 15,
 ) -> dict[str, Any]:
     """Aggregate filtered remote files by folder path up to `depth`, sorted by size."""
-    files, _folder_count, _total_bytes = client.walk_tree(root_item_id=root_item_id)
+    files, _folder_count, _total_bytes = client.walk_tree(
+        root_item_id=root_item_id,
+        skip_onenote=skip_onenote,
+    )
     filtered = _filter_entries(
         files,
         include=include,
@@ -355,7 +368,7 @@ def _download_one(
                     current_url, stream=True, timeout=client.timeout
                 )
                 if resp.status_code in (401, 403) and item_id and not refreshed_auth:
-                    failed_token = client.token
+                    failed_token = client.get_token()
                     status_code = resp.status_code
                     resp.close()
                     refreshed = client.get_download_url(item_id)
@@ -371,11 +384,15 @@ def _download_one(
                     if resp.status_code == 401 and client.refresh_token_once(failed_token):
                         resp.close()
                         refreshed = client.get_download_url(item_id)
-                        if refreshed:
-                            current_url = refreshed
-                            resp = client.session.get(
-                                current_url, stream=True, timeout=client.timeout
+                        if not refreshed:
+                            raise RuntimeError(
+                                f"Failed to refresh @content.downloadUrl for item {item_id!r} "
+                                "after token refresh."
                             )
+                        current_url = refreshed
+                        resp = client.session.get(
+                            current_url, stream=True, timeout=client.timeout
+                        )
                     refreshed_auth = True
 
                 with resp:
@@ -471,7 +488,14 @@ def _run_sync_entries(
     start = time.monotonic()
     dest_root = Path(dest_dir).resolve()
     total_bytes = sum(int(f.get("size") or 0) for f in files)
-    rate_limiter = RateLimiter(max_rate) if max_rate is not None and max_rate > 0 else None
+    if max_rate is not None:
+        if max_rate <= 0:
+            raise ValueError("max_rate must be a positive integer.")
+        rate_limiter: RateLimiter | None = RateLimiter(max_rate)
+        effective_chunk_size = min(chunk_size, max(8192, max_rate // 10))
+    else:
+        rate_limiter = None
+        effective_chunk_size = chunk_size
 
     stats = SyncStats(
         total_files=len(files),
@@ -487,7 +511,7 @@ def _run_sync_entries(
         try:
             dest_path = _safe_dest_path(dest_root, rel_path)
         except ValueError as exc:
-            error_msg = sanitize_text(str(exc), client.token)
+            error_msg = sanitize_text(str(exc), client.get_token())
             with lock:
                 stats.failed_files += 1
                 stats.failures.append(
@@ -544,7 +568,7 @@ def _run_sync_entries(
                     client,
                     entry,
                     dest_path,
-                    chunk_size,
+                    effective_chunk_size,
                     verify_hash,
                     rate_limiter,
                 ): entry
@@ -576,7 +600,7 @@ def _run_sync_entries(
                             )
                         )
                 except Exception as exc:
-                    error_msg = sanitize_text(str(exc), client.token)
+                    error_msg = sanitize_text(str(exc), client.get_token())
                     with lock:
                         stats.failed_files += 1
                         stats.failures.append(
@@ -604,7 +628,7 @@ def _run_sync_entries(
 
     stats.elapsed_seconds = round(time.monotonic() - start, 3)
 
-    if failed_manifest and stats.failures:
+    if failed_manifest and not dry_run:
         manifest_path = Path(failed_manifest)
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_path.write_text(
@@ -633,7 +657,10 @@ def sync_tree(
     max_rate: int | None = None,
 ) -> SyncStats:
     """Synchronize a SharePoint drive tree to dest_dir."""
-    files, _folder_count, _total_bytes = client.walk_tree(root_item_id=root_item_id)
+    files, _folder_count, _total_bytes = client.walk_tree(
+        root_item_id=root_item_id,
+        skip_onenote=skip_onenote,
+    )
     filtered = _filter_entries(
         files,
         include=include,
