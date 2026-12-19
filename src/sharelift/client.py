@@ -9,10 +9,12 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 
 import requests
 from requests.adapters import HTTPAdapter
+
+from sharelift.curl_parser import sanitize_text
 
 _RETRY_AFTER_MAX_DELAY = 120.0
 
@@ -90,6 +92,16 @@ class SharePointV2Client:
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
 
+    def close(self) -> None:
+        """Close the underlying HTTP session."""
+        self.session.close()
+
+    def __enter__(self) -> SharePointV2Client:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
     def get_token(self) -> str:
         """Thread-safely return the active access token."""
         with self._token_lock:
@@ -155,7 +167,15 @@ class SharePointV2Client:
                 continue
 
             resp.raise_for_status()
-            return resp.json()
+            try:
+                return resp.json()
+            except ValueError as exc:
+                safe_url = sanitize_text(current_url, self.get_token())
+                content_type = resp.headers.get("Content-Type", "unknown")
+                raise RuntimeError(
+                    f"Received non-JSON response (HTTP {resp.status_code}, "
+                    f"Content-Type: {content_type}) from {safe_url}"
+                ) from exc
 
         if last_exc is not None:
             raise last_exc
@@ -166,7 +186,8 @@ class SharePointV2Client:
         if item_id == "root":
             url = f"{self.drive_base}/root/children"
         else:
-            url = f"{self.drive_base}/items/{item_id}/children"
+            encoded_id = quote(item_id, safe="")
+            url = f"{self.drive_base}/items/{encoded_id}/children"
 
         token_now = self.get_token()
         params: dict[str, Any] | None = {"access_token": token_now, "$top": top}
@@ -186,7 +207,8 @@ class SharePointV2Client:
 
     def get_download_url(self, item_id: str) -> str | None:
         """Fetch fresh @content.downloadUrl for an item."""
-        url = f"{self.drive_base}/items/{item_id}"
+        encoded_id = quote(item_id, safe="")
+        url = f"{self.drive_base}/items/{encoded_id}"
         token_now = self.get_token()
         data = self._get_json(url, params={"access_token": token_now})
         download_url = data.get("@content.downloadUrl")

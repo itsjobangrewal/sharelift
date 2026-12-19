@@ -2,9 +2,28 @@
 
 All notable changes to **sharelift** are documented in this file.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-19
+
+### Added
+- `sharelift.__version__` (via `importlib.metadata.version("sharelift")` with fallback) exported in `__all__`, CLI `--version` flag, `python -m sharelift` entry point (`__main__.py`), and `py.typed` PEP 561 marker included in wheel package data.
+- `--timeout` option (float seconds, default `60.0`, validated `> 0`) on `inspect`, `tree`, `sync`, and `retry`, with HTTP connection pool sizing scaled via `max(16, concurrency)` for `sync` and `retry`.
+- `SharePointV2Client.close()` and context manager (`__enter__`/`__exit__`) support, used by CLI commands to close sessions cleanly.
+- `--curl` / `--curl-file` flag aliases on `parse-curl` (keeping `--input` / `--file`).
+- PEP 639 license metadata (`license = "MIT"`, `license-files = ["LICENSE"]`), `keywords`, `classifiers`, and `Changelog` URL in `pyproject.toml`.
+- CI matrix coverage on `windows-latest` (Python 3.12) and a `packaging` job running `python -m build`, `twine check`, and an installed-wheel `--version` smoke test.
+- Release workflow test gate, tag/version consistency check, shared `dist` artifact upload, least-privilege per-job permissions, and PyPI Trusted Publishing job (`pypa/gh-action-pypi-publish@release/v1`).
+
+### Changed
+- Validate `--concurrency >= 1` and `--top >= 0` in both CLI argument parsing and library functions (`build_tree`, `_run_sync_entries`).
+- Catch `KeyboardInterrupt` in `cli.main()` and exit with status `130`.
+- Warn on stderr in CLI commands when targeting plaintext `http://` URLs for non-localhost hosts.
+- Replace `<owner>` placeholder with `itsjobangrewal` in `docs/colab-guide.md`.
 
 ### Fixed
+- URL-encode `item_id` (`urllib.parse.quote(..., safe="")`) in `SharePointV2Client.list_children` and `get_download_url`.
+- Raise a sanitized `RuntimeError` mentioning non-JSON responses in `_get_json` when a 2xx body is not valid JSON (e.g., an HTML login page).
+- Handle Windows CMD caret-escaped quotes (`^"`) in `_normalize_curl_text`.
+- Reject path-addressed SharePoint URLs (`/drives/<id>/root:/Some/Path:/children`) with a clear `ValueError` instead of silently resolving `item_id="root"`.
 - Sanitize `access_token=` / `access_token%3D` query parameters, `Authorization: Bearer` values, and literal tokens from `SyncStats.failures`, `failed.json`, and progress events via a shared `sanitize_text` helper in `curl_parser.py` (also reused by `cli.py`).
 - Retry downloads in `_download_one` on HTTP `429`, `5xx`, and transient `requests.RequestException` errors (connect and mid-stream) bounded by `client.max_retries` using `_retry_delay`, while preserving `401`/`403` URL/token refresh and not retrying non-retryable `4xx`.
 - Create `.part` temp files alongside each destination file (`dest_path.parent`) for atomic same-filesystem `os.replace`, remove the shared `/tmp` `TemporaryDirectory`, and fail entries cleanly when `dest_path` is an existing directory.

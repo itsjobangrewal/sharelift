@@ -12,7 +12,9 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
+from sharelift import __version__
 from sharelift.client import SharePointV2Client
 from sharelift.curl_parser import CurlTarget, parse_curl_or_url, redact_token, sanitize_text
 from sharelift.sync import (
@@ -52,6 +54,51 @@ def _read_text_input(inline: str | None, file_path: str | None, *, label: str) -
     raise ValueError(f"Provide {label} via inline flag, file flag, or stdin.")
 
 
+def _warn_if_insecure_url(drive_base: str) -> None:
+    """Print a warning to stderr when using plaintext HTTP for a non-localhost host."""
+    parsed = urlparse(drive_base)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme.lower() == "http" and host not in ("localhost", "127.0.0.1", "::1"):
+        print(
+            f"warning: insecure http:// URL for host {host!r}; "
+            "access token will be sent unencrypted.",
+            file=sys.stderr,
+        )
+
+
+def _positive_float(value: str) -> float:
+    """Argparse type validator for strictly positive floats."""
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {value!r}") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f"value must be > 0 (got {value!r})")
+    return parsed
+
+
+def _positive_int(value: str) -> int:
+    """Argparse type validator for integers >= 1."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {value!r}") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f"value must be >= 1 (got {value!r})")
+    return parsed
+
+
+def _non_negative_int(value: str) -> int:
+    """Argparse type validator for integers >= 0."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"value must be >= 0 (got {value!r})")
+    return parsed
+
+
 def _resolve_target(args: argparse.Namespace) -> tuple[str, str, str]:
     """Resolve (drive_base, token, root_item_id) from CLI arguments."""
     has_curl = (
@@ -74,12 +121,14 @@ def _resolve_target(args: argparse.Namespace) -> tuple[str, str, str]:
                 "are required when specifying a drive directly."
             )
         drive_base = args.drive_url.rstrip("/")
+        _warn_if_insecure_url(drive_base)
         root_id = args.root_id or "root"
         return drive_base, token, root_id
 
     if has_curl:
         raw = _read_text_input(args.curl, args.curl_file, label="--curl or --curl-file")
         target: CurlTarget = parse_curl_or_url(raw)
+        _warn_if_insecure_url(target.drive_base)
         root_id = args.root_id or target.item_id
         return target.drive_base, target.token, root_id
 
@@ -87,6 +136,7 @@ def _resolve_target(args: argparse.Namespace) -> tuple[str, str, str]:
         raw = sys.stdin.read()
         if raw.strip():
             target = parse_curl_or_url(raw)
+            _warn_if_insecure_url(target.drive_base)
             root_id = args.root_id or target.item_id
             return target.drive_base, target.token, root_id
 
@@ -171,6 +221,17 @@ def _add_filter_args(parser: argparse.ArgumentParser) -> None:
         "--skip-onenote",
         action="store_true",
         help="Skip OneNote notebooks/files (.one, .onetoc2, or oneNote package).",
+    )
+
+
+def _add_timeout_arg(parser: argparse.ArgumentParser) -> None:
+    """Add --timeout argument."""
+    parser.add_argument(
+        "--timeout",
+        type=_positive_float,
+        default=60.0,
+        metavar="SECONDS",
+        help="HTTP request timeout in seconds (default: 60).",
     )
 
 
@@ -261,19 +322,24 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     drive_base, token, root_id = _resolve_target(args)
     min_size = _parse_optional_size(args.min_size)
     max_size = _parse_optional_size(args.max_size)
-    client = SharePointV2Client(drive_base, token, proxy=args.proxy)
-    try:
-        info: dict[str, Any] = inspect_tree(
-            client,
-            root_item_id=root_id,
-            include=args.include,
-            exclude=args.exclude,
-            min_size=min_size,
-            max_size=max_size,
-            skip_onenote=args.skip_onenote,
-        )
-    except Exception as exc:
-        raise RuntimeError(_sanitize_text(str(exc), token)) from exc
+    with SharePointV2Client(
+        drive_base,
+        token,
+        timeout=args.timeout,
+        proxy=args.proxy,
+    ) as client:
+        try:
+            info: dict[str, Any] = inspect_tree(
+                client,
+                root_item_id=root_id,
+                include=args.include,
+                exclude=args.exclude,
+                min_size=min_size,
+                max_size=max_size,
+                skip_onenote=args.skip_onenote,
+            )
+        except Exception as exc:
+            raise RuntimeError(_sanitize_text(str(exc), token)) from exc
 
     file_count = int(info.get("file_count", info.get("files", 0)))
     folder_count = int(info.get("folder_count", info.get("folders", 0)))
@@ -334,21 +400,26 @@ def _cmd_tree(args: argparse.Namespace) -> int:
     drive_base, token, root_id = _resolve_target(args)
     min_size = _parse_optional_size(args.min_size)
     max_size = _parse_optional_size(args.max_size)
-    client = SharePointV2Client(drive_base, token, proxy=args.proxy)
-    try:
-        tree_data: dict[str, Any] = build_tree(
-            client,
-            root_item_id=root_id,
-            include=args.include,
-            exclude=args.exclude,
-            min_size=min_size,
-            max_size=max_size,
-            skip_onenote=args.skip_onenote,
-            depth=args.depth,
-            top=args.top,
-        )
-    except Exception as exc:
-        raise RuntimeError(_sanitize_text(str(exc), token)) from exc
+    with SharePointV2Client(
+        drive_base,
+        token,
+        timeout=args.timeout,
+        proxy=args.proxy,
+    ) as client:
+        try:
+            tree_data: dict[str, Any] = build_tree(
+                client,
+                root_item_id=root_id,
+                include=args.include,
+                exclude=args.exclude,
+                min_size=min_size,
+                max_size=max_size,
+                skip_onenote=args.skip_onenote,
+                depth=args.depth,
+                top=args.top,
+            )
+        except Exception as exc:
+            raise RuntimeError(_sanitize_text(str(exc), token)) from exc
 
     if args.json:
         print(json.dumps(tree_data, indent=2))
@@ -363,33 +434,35 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     max_size = _parse_optional_size(args.max_size)
     max_rate = _parse_optional_size(args.max_rate)
     refresher = _interactive_token_refresher if args.interactive_refresh else None
-    client = SharePointV2Client(
+    with SharePointV2Client(
         drive_base,
         token,
+        timeout=args.timeout,
+        pool_size=max(16, args.concurrency),
         proxy=args.proxy,
         token_refresher=refresher,
-    )
-    progress_cb = _make_progress_cb(client.get_token, args.quiet)
+    ) as client:
+        progress_cb = _make_progress_cb(client.get_token, args.quiet)
 
-    try:
-        stats: SyncStats = sync_tree(
-            client,
-            dest_dir=args.dest,
-            root_item_id=root_id,
-            concurrency=args.concurrency,
-            dry_run=args.dry_run,
-            failed_manifest=args.failed_manifest,
-            progress_cb=progress_cb,
-            include=args.include,
-            exclude=args.exclude,
-            verify_hash=args.verify_hash,
-            min_size=min_size,
-            max_size=max_size,
-            skip_onenote=args.skip_onenote,
-            max_rate=max_rate,
-        )
-    except Exception as exc:
-        raise RuntimeError(_sanitize_text(str(exc), client.get_token())) from exc
+        try:
+            stats: SyncStats = sync_tree(
+                client,
+                dest_dir=args.dest,
+                root_item_id=root_id,
+                concurrency=args.concurrency,
+                dry_run=args.dry_run,
+                failed_manifest=args.failed_manifest,
+                progress_cb=progress_cb,
+                include=args.include,
+                exclude=args.exclude,
+                verify_hash=args.verify_hash,
+                min_size=min_size,
+                max_size=max_size,
+                skip_onenote=args.skip_onenote,
+                max_rate=max_rate,
+            )
+        except Exception as exc:
+            raise RuntimeError(_sanitize_text(str(exc), client.get_token())) from exc
 
     mode = "Dry run complete" if args.dry_run else "Sync complete"
     _print_sync_summary(mode, stats)
@@ -400,27 +473,29 @@ def _cmd_retry(args: argparse.Namespace) -> int:
     drive_base, token, _root_id = _resolve_target(args)
     max_rate = _parse_optional_size(args.max_rate)
     refresher = _interactive_token_refresher if args.interactive_refresh else None
-    client = SharePointV2Client(
+    with SharePointV2Client(
         drive_base,
         token,
+        timeout=args.timeout,
+        pool_size=max(16, args.concurrency),
         proxy=args.proxy,
         token_refresher=refresher,
-    )
-    progress_cb = _make_progress_cb(client.get_token, args.quiet)
+    ) as client:
+        progress_cb = _make_progress_cb(client.get_token, args.quiet)
 
-    try:
-        stats: SyncStats = retry_failed(
-            client,
-            failed_manifest_path=args.failed_manifest,
-            dest_dir=args.dest,
-            concurrency=args.concurrency,
-            verify_hash=args.verify_hash,
-            max_rate=max_rate,
-            failed_manifest=args.out_manifest,
-            progress_cb=progress_cb,
-        )
-    except Exception as exc:
-        raise RuntimeError(_sanitize_text(str(exc), client.get_token())) from exc
+        try:
+            stats: SyncStats = retry_failed(
+                client,
+                failed_manifest_path=args.failed_manifest,
+                dest_dir=args.dest,
+                concurrency=args.concurrency,
+                verify_hash=args.verify_hash,
+                max_rate=max_rate,
+                failed_manifest=args.out_manifest,
+                progress_cb=progress_cb,
+            )
+        except Exception as exc:
+            raise RuntimeError(_sanitize_text(str(exc), client.get_token())) from exc
 
     _print_sync_summary("Retry complete", stats)
     return 1 if stats.failed_files > 0 else 0
@@ -432,6 +507,11 @@ def build_parser() -> argparse.ArgumentParser:
         prog="sharelift",
         description="Lift files out of OAuth-locked SharePoint / OneDrive for Business.",
     )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     p_parse = subparsers.add_parser(
@@ -439,8 +519,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Parse a SharePoint _api/v2.0 cURL command or URL and inspect token expiry.",
     )
     parse_group = p_parse.add_mutually_exclusive_group()
-    parse_group.add_argument("--input", help="Inline cURL command or URL.")
-    parse_group.add_argument("--file", help="Path to a file containing the cURL command or URL.")
+    parse_group.add_argument("--input", "--curl", dest="input", help="Inline cURL command or URL.")
+    parse_group.add_argument(
+        "--file",
+        "--curl-file",
+        dest="file",
+        help="Path to a file containing the cURL command or URL.",
+    )
     p_parse.add_argument("--json", action="store_true", help="Output result as JSON.")
     p_parse.set_defaults(func=_cmd_parse_curl)
 
@@ -451,6 +536,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_auth_args(p_inspect)
     _add_filter_args(p_inspect)
     _add_proxy_arg(p_inspect)
+    _add_timeout_arg(p_inspect)
     p_inspect.add_argument("--json", action="store_true", help="Output result as JSON.")
     p_inspect.set_defaults(func=_cmd_inspect)
 
@@ -461,13 +547,19 @@ def build_parser() -> argparse.ArgumentParser:
     _add_auth_args(p_tree)
     _add_filter_args(p_tree)
     _add_proxy_arg(p_tree)
+    _add_timeout_arg(p_tree)
     p_tree.add_argument(
         "--depth",
         type=int,
         default=2,
         help="Folder depth to aggregate (default: 2).",
     )
-    p_tree.add_argument("--top", type=int, default=15, help="Max folders to show (default: 15).")
+    p_tree.add_argument(
+        "--top",
+        type=_non_negative_int,
+        default=15,
+        help="Max folders to show (0 for all, default: 15).",
+    )
     p_tree.add_argument("--json", action="store_true", help="Output result as JSON.")
     p_tree.set_defaults(func=_cmd_tree)
 
@@ -479,9 +571,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_auth_args(p_sync)
     _add_filter_args(p_sync)
     _add_proxy_arg(p_sync)
+    _add_timeout_arg(p_sync)
     p_sync.add_argument(
         "--concurrency",
-        type=int,
+        type=_positive_int,
         default=8,
         help="Number of worker threads (default: 8).",
     )
@@ -532,9 +625,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_retry.add_argument("--dest", required=True, help="Destination directory.")
     _add_auth_args(p_retry)
     _add_proxy_arg(p_retry)
+    _add_timeout_arg(p_retry)
     p_retry.add_argument(
         "--concurrency",
-        type=int,
+        type=_positive_int,
         default=8,
         help="Number of worker threads (default: 8).",
     )
@@ -576,6 +670,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
     except Exception as exc:
         print(f"error: {_sanitize_text(str(exc))}", file=sys.stderr)
         return 1

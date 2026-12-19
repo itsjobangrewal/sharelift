@@ -38,7 +38,7 @@ In the next cell, install `sharelift`:
 !pip install -q sharelift
 ```
 
-*(If installing from a git checkout or local repo, use `!pip install -q git+https://github.com/<owner>/sharelift.git`.)*
+*(If installing from a git checkout or local repo, use `!pip install -q git+https://github.com/itsjobangrewal/sharelift.git`.)*
 
 ---
 

@@ -121,3 +121,26 @@ def test_redact_token_and_repr_never_leak_raw_token() -> None:
 def test_parse_curl_or_url_rejects_invalid_inputs(bad_input: str) -> None:
     with pytest.raises(ValueError):
         parse_curl_or_url(bad_input)
+
+
+def test_parse_windows_cmd_caret_escaped_quotes_bearer_header() -> None:
+    token = _make_jwt({"exp": 1800000000})
+    cmd_curl = (
+        'curl ^"https://tenant.sharepoint.com/_api/v2.0/drives/drv-cmd/root/children^" ^\r\n'
+        f'  -H ^"Authorization: Bearer {token}^"'
+    )
+    target = parse_curl_or_url(cmd_curl)
+    assert target.drive_base == "https://tenant.sharepoint.com/_api/v2.0/drives/drv-cmd"
+    assert target.item_id == "root"
+    assert target.token == token
+    assert target.expires_at == 1800000000
+
+
+def test_parse_curl_rejects_path_addressed_root_url() -> None:
+    token = _make_jwt({"exp": 1800000000})
+    url = (
+        "https://tenant.sharepoint.com/_api/v2.0/drives/drv1"
+        f"/root:/Some/Folder/Path:/children?access_token={token}"
+    )
+    with pytest.raises(ValueError, match="Path-addressed"):
+        parse_curl_or_url(url)
