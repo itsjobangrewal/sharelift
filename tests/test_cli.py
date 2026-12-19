@@ -467,3 +467,108 @@ def test_interactive_token_refresher_requires_tty(
     monkeypatch.setattr("sharelift.cli.sys.stdin", _NonTtyStdin("not-a-tty\n"))
     with pytest.raises(ValueError, match="interactive terminal"):
         _interactive_token_refresher()
+
+
+def test_version_export_flag_and_module_entrypoint(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import runpy
+
+    import sharelift
+
+    assert "__version__" in sharelift.__all__
+    assert isinstance(sharelift.__version__, str) and sharelift.__version__
+
+    with pytest.raises(SystemExit) as exc_flag:
+        main(["--version"])
+    assert exc_flag.value.code == 0
+    assert f"sharelift {sharelift.__version__}" in capsys.readouterr().out
+
+    monkeypatch.setattr("sys.argv", ["sharelift", "--version"])
+    with pytest.raises(SystemExit) as exc_mod:
+        runpy.run_module("sharelift", run_name="__main__")
+    assert exc_mod.value.code == 0
+    assert f"sharelift {sharelift.__version__}" in capsys.readouterr().out
+
+
+def test_cli_validation_timeout_concurrency_and_top() -> None:
+    parser = build_parser()
+    drive_url = "https://contoso.sharepoint.com/_api/v2.0/drives/drv1"
+
+    parsed = parser.parse_args(
+        ["sync", "--dest", "/tmp/out", "--drive-url", drive_url, "--timeout", "12.5"]
+    )
+    assert parsed.timeout == 12.5
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["inspect", "--drive-url", drive_url, "--timeout", "0"]
+        )
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["inspect", "--drive-url", drive_url, "--timeout", "-5"]
+        )
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["sync", "--dest", "/tmp/out", "--drive-url", drive_url, "--concurrency", "0"]
+        )
+    with pytest.raises(SystemExit):
+        parser.parse_args(["tree", "--drive-url", drive_url, "--top", "-1"])
+    assert parser.parse_args(["tree", "--drive-url", drive_url, "--top", "0"]).top == 0
+
+
+def test_cli_keyboard_interrupt_returns_130(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def _raise_kbi(_args: Any) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("sharelift.cli._cmd_parse_curl", _raise_kbi)
+    rc = main(["parse-curl", "--input", "https://example.com"])
+    assert rc == 130
+    assert "Interrupted" in capsys.readouterr().err
+
+
+def test_cli_parse_curl_aliases_and_http_warning(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    raw_token = _make_jwt(1893456000)
+    curl_cmd = (
+        "curl 'https://contoso.sharepoint.com/_api/v2.0/drives/drv-alias"
+        f"/root/children?access_token={raw_token}'"
+    )
+    assert main(["parse-curl", "--curl", curl_cmd, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["drive_base"].endswith("/drv-alias")
+
+    curl_file = tmp_path / "cmd.curl"
+    curl_file.write_text(curl_cmd, encoding="utf-8")
+    assert main(["parse-curl", "--curl-file", str(curl_file), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["drive_base"].endswith("/drv-alias")
+
+    parser = build_parser()
+    insecure_args = parser.parse_args(
+        [
+            "inspect",
+            "--drive-url",
+            "http://sharepoint.example.com/_api/v2.0/drives/drv-http",
+            "--token",
+            "tok_http",
+        ]
+    )
+    _resolve_target(insecure_args)
+    assert "insecure http://" in capsys.readouterr().err
+
+    local_args = parser.parse_args(
+        [
+            "inspect",
+            "--drive-url",
+            "http://127.0.0.1:8080/_api/v2.0/drives/drv-local",
+            "--token",
+            "tok_local",
+        ]
+    )
+    _resolve_target(local_args)
+    assert capsys.readouterr().err == ""

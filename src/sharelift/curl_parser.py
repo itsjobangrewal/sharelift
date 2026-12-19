@@ -69,8 +69,8 @@ def _normalize_curl_text(raw: str) -> str:
     """Collapse bash (\\) and Windows CMD (^) line continuations and CMD escapes."""
     # Remove line continuations: trailing \ or ^ before newline
     text = re.sub(r"[\\^]\s*\r?\n", " ", raw.strip())
-    # Unescape common Windows CMD caret-escaped URL characters (^&, ^=, ^?, ^%)
-    text = re.sub(r"\^([&=?%])", r"\1", text)
+    # Unescape common Windows CMD caret-escaped characters (^&, ^=, ^?, ^%, ^")
+    text = re.sub(r'\^([&=?%"])', r"\1", text)
     return text
 
 
@@ -111,6 +111,12 @@ def parse_curl_or_url(raw: str) -> CurlTarget:
         )
 
     drive_base = match.group(1).rstrip("/")
+    tail = match.group(3) or ""
+    if re.match(r"^/root:", tail, re.IGNORECASE):
+        raise ValueError(
+            "Path-addressed SharePoint URLs ('/root:/path:/...') are not supported; "
+            "use an '/items/<id>/children' or '/root/children' URL instead."
+        )
     item_id = match.group(2) or "root"
     full_url = match.group(0)
 

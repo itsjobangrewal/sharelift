@@ -246,6 +246,8 @@ def build_tree(
     top: int = 15,
 ) -> dict[str, Any]:
     """Aggregate filtered remote files by folder path up to `depth`, sorted by size."""
+    if top < 0:
+        raise ValueError("top must be >= 0.")
     files, _folder_count, _total_bytes = client.walk_tree(
         root_item_id=root_item_id,
         skip_onenote=skip_onenote,
@@ -485,6 +487,8 @@ def _run_sync_entries(
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> SyncStats:
     """Execute sync over a prepared list of file entries."""
+    if concurrency < 1:
+        raise ValueError("concurrency must be >= 1.")
     start = time.monotonic()
     dest_root = Path(dest_dir).resolve()
     total_bytes = sum(int(f.get("size") or 0) for f in files)

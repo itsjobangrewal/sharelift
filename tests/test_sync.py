@@ -1157,6 +1157,19 @@ def test_max_rate_zero_raises_value_error(
         sync_tree(client, str(tmp_path / "out"), max_rate=0)
 
 
+def test_build_tree_and_sync_tree_validate_top_and_concurrency(
+    sync_server: _SyncMockServer,
+    tmp_path: Path,
+) -> None:
+    drive_base = f"{sync_server.base_url}/_api/v2.0/drives/drv1"
+    sync_server.tree_children["root"] = []
+    client = SharePointV2Client(drive_base=drive_base, token="tok_val")
+    with pytest.raises(ValueError, match="top"):
+        build_tree(client, top=-1)
+    with pytest.raises(ValueError, match="concurrency"):
+        sync_tree(client, str(tmp_path / "out"), concurrency=0)
+
+
 def test_max_rate_scales_effective_chunk_size(
     sync_server: _SyncMockServer,
     tmp_path: Path,

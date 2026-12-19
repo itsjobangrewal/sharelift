@@ -501,3 +501,88 @@ def test_retry_delay_http_date_and_cap() -> None:
     huge_resp.headers["Retry-After"] = "9999"
     capped = _retry_delay(huge_resp, attempt=0)
     assert 120.0 <= capped <= 121.0
+
+
+def test_client_close_and_context_manager(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = SharePointV2Client(
+        drive_base="https://tenant.sharepoint.com/_api/v2.0/drives/drv1",
+        token="tok_ctx",
+    )
+    closed = {"count": 0}
+    real_close = client.session.close
+
+    def _spy_close() -> None:
+        closed["count"] += 1
+        real_close()
+
+    monkeypatch.setattr(client.session, "close", _spy_close)
+    with client as entered:
+        assert entered is client
+        assert closed["count"] == 0
+    assert closed["count"] == 1
+
+
+def test_item_id_url_encoded_in_list_children_and_get_download_url(
+    mock_server: _MockSharePointServer,
+) -> None:
+    drive_base = f"{mock_server.base_url}/_api/v2.0/drives/drv1"
+    raw_id = "id/with space?x=1#frag"
+    encoded_id = "id%2Fwith%20space%3Fx%3D1%23frag"
+
+    client = SharePointV2Client(drive_base=drive_base, token="tok_enc")
+    captured_urls: list[str] = []
+
+    class _FakeResp:
+        status_code = 200
+        headers = {"Content-Type": "application/json"}
+
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    def _fake_get(url: str, params: Any = None, timeout: Any = None) -> _FakeResp:
+        captured_urls.append(url)
+        if url.endswith("/children"):
+            return _FakeResp({"value": []})
+        return _FakeResp({"@content.downloadUrl": "https://example.com/dl"})
+
+    client.session.get = _fake_get  # type: ignore[method-assign]
+    client.list_children(raw_id)
+    dl = client.get_download_url(raw_id)
+
+    assert dl == "https://example.com/dl"
+    assert captured_urls[0] == f"{drive_base}/items/{encoded_id}/children"
+    assert captured_urls[1] == f"{drive_base}/items/{encoded_id}"
+
+
+def test_get_json_non_json_200_raises_sanitized_runtime_error() -> None:
+    secret_tok = "tok_super_secret_nonjson_999"
+    client = SharePointV2Client(
+        drive_base="https://tenant.sharepoint.com/_api/v2.0/drives/drv1",
+        token=secret_tok,
+    )
+
+    class _HtmlResp:
+        status_code = 200
+        headers = {"Content-Type": "text/html; charset=utf-8"}
+
+        def raise_for_status(self) -> None:
+            return
+
+        def json(self) -> Any:
+            raise ValueError("No JSON object could be decoded")
+
+    client.session.get = lambda *a, **kw: _HtmlResp()  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="non-JSON response") as exc_info:
+        client._get_json(
+            f"https://tenant.sharepoint.com/_api/v2.0/drives/drv1/root/children"
+            f"?access_token={secret_tok}"
+        )
+    message = str(exc_info.value)
+    assert secret_tok not in message
+    assert "<redacted>" in message or "tok_..._999" in message
